@@ -43,6 +43,18 @@ test('all params are exposed verbatim (sensitive data included)', () => {
   assert.equal(q!.params![1], long, 'long string exposed verbatim');
 });
 
+test('run() emits exactly one query event per execution', () => {
+  const { db, entries } = collect({ level: 'debug' });
+  db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY)');
+  entries.length = 0;
+  db.run('INSERT INTO t (id) VALUES (?)', 1);
+  const runs = entries.filter(
+    (entry) => entry.event === 'query' && entry.message.startsWith('run: INSERT'),
+  );
+  assert.equal(runs.length, 1, 'duplicate onLog events would double-count every write');
+  db.close();
+});
+
 test('transaction lifecycle events (BEGIN/COMMIT/ROLLBACK/SAVEPOINT)', () => {
   const { db, entries } = collect();
   db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY)');

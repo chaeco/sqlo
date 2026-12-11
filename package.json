@@ -1,6 +1,6 @@
 {
   "name": "@chaeco/sqlo",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "description": "Lightweight, SQLite-only ORM built on Node.js built-in node:sqlite. Zero native dependencies.",
   "type": "module",
   "main": "./dist/index.js",
@@ -12,7 +12,8 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "!dist/test"
   ],
   "publishConfig": {
     "access": "public",

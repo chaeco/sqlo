@@ -405,7 +405,6 @@ export class Sqlo<const B extends BaseColumns = {}> implements Executor {
     const result = stmt.run(...toBindables(params) as SQLInputValue[]);
     if (SCHEMA_MUTATION_RE.test(sql)) this.#statements.clear();
     this.#log('query', `run: ${sql}`, { sql, params, durationMs: performance.now() - started });
-    this.#log('query', `run: ${sql}`, { sql, params, durationMs: performance.now() - started });
     return result;
   }
 

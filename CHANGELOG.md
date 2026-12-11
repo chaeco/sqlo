@@ -5,6 +5,17 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.8.2] - 2026-12-11
+
+### Fixed
+
+- **重复的 `run` 查询日志** — 0.8.1 的缓存失效修复在 `Sqlo#run()` 中留下了
+  重复的 `#log` 调用；开启 `onLog` 时同一条 `run` 语句会收到两次事件。已移除，
+  日志计数与 0.8.0 一致。
+- **npm 包误带测试产物** — `files` 增加 `!dist/test`；发布包从 33 个文件
+  （约 932KB unpacked）降到 9 个文件（约 690KB unpacked），不再把 `dist/test`
+  发给使用者。
+
 ## [0.8.1] - 2026-12-11
 
 0.8.0 的发布在 Node 22 测试阶段失败，**未发布到 npm**；0.8.1 包含修复，
