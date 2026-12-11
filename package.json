@@ -13,7 +13,10 @@
   },
   "files": [
     "dist",
-    "!dist/test"
+    "!dist/test",
+    "llms.txt",
+    "llms-full.txt",
+    "AGENTS.md"
   ],
   "publishConfig": {
     "access": "public",
@@ -29,6 +32,8 @@
     "bench": "node scripts/bench.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.build.json",
     "lint": "eslint .",
+    "docs:llms": "node scripts/build-llms.mjs",
+    "docs:llms:check": "node scripts/build-llms.mjs --check",
     "prepublishOnly": "npm run build"
   },
   "devDependencies": {

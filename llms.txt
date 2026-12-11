@@ -1,0 +1,117 @@
+# @chaeco/sqlo
+
+> Synchronous, SQLite-only ORM for Node.js built on the built-in `node:sqlite` module: plain-object schema DSL, typed CRUD models, a parameter-bound fluent query builder, SQL-file migrations, and an optional worker-thread wrapper. Zero third-party runtime dependencies.
+
+## Quick facts
+
+| Field | Value |
+|---|---|
+| Package | `@chaeco/sqlo` (ESM, `"type": "module"`) |
+| Version | 0.8.2 (pre-1.0) |
+| Runtime | Node.js >= 22.5.0 (`node:sqlite`); CI runs Node 22 and 24 |
+| Database | SQLite only, through Node's built-in `node:sqlite` (`DatabaseSync`) |
+| Runtime dependencies | none; no postinstall step, no native compilation |
+| Module builds | ESM only: `dist/index.js` + `dist/index.d.ts`; no CommonJS build |
+| Execution model | every database call is synchronous and blocks the calling thread |
+| License | MIT |
+
+## Minimal example
+
+```js
+import { Sqlo } from '@chaeco/sqlo';
+
+const db = new Sqlo({ path: ':memory:' });
+const users = db.define({
+  name: 'users',
+  columns: {
+    id: { type: 'INTEGER', primaryKey: true, autoIncrement: true },
+    name: { type: 'TEXT', notNull: true },
+    age: { type: 'INTEGER' },
+  },
+});
+users.sync();                                        // DDL is explicit
+const alice = users.insert({ name: 'alice', age: 30 });
+const adults = users.findAll({ age: { gte: 18 } });   // [{ id: 1, name: 'alice', age: 30 }]
+db.close();
+```
+
+## Docs
+
+| Document | Contents |
+|---|---|
+| [README.md](./README.md) | Full contract: Install, Quick start, API, Behavior, Errors, Compatibility |
+| [README.zh-CN.md](./README.zh-CN.md) | Chinese translation of README.md, same information |
+| [AGENTS.md](./AGENTS.md) | Source map, commands, conventions, gotchas for coding agents |
+| [examples/basic/README.md](./examples/basic/README.md) | Runnable example covering migrations, CRUD, joins, ATTACH, MultiSqlo |
+| [CHANGELOG.md](./CHANGELOG.md) | Version history, newest first |
+| [llms-full.txt](./llms-full.txt) | All of the above documentation in one file |
+| [dist/index.d.ts](./dist/index.d.ts) | Authoritative TypeScript declarations for every export |
+
+## API
+
+Values:
+
+| Signature | Description |
+|---|---|
+| `new Sqlo(options?: SqloOptions \| string) => Sqlo` | Open a `node:sqlite` connection; `':memory:'` when `options.path` is omitted. |
+| `new MultiSqlo(options: MultiSqloOptions) => MultiSqlo` | Per-tenant pool: one SQLite file and one `Sqlo` connection per user. |
+| `new AsyncSqlo(path: string, options?: AsyncSqloOptions) => AsyncSqlo` | Same ORM surface with execution moved to a worker thread. |
+| `Model` | Typed CRUD class returned by `db.define()`; construct it directly only with a custom `Executor`. |
+| `QueryBuilder` | Fluent SELECT builder returned by `model.query()`; `new QueryBuilder(exec, table)`. |
+| `AsyncModel` | Async CRUD class returned by `asyncDb.define()`. |
+| `AsyncQueryBuilder` | Async SELECT builder returned by `asyncModel.query()`. |
+| `sql\`...\`` | Tagged template producing a `SqlFragment` with `?` placeholders and collected params. |
+| `sql.ident(name) => Ident` | Quote an identifier for interpolation into a `sql` fragment. |
+| `raw(text, params?) => SqlFragment` | Build a fragment from literal SQL; the caller owns safety. |
+| `quoteIdent(name) => string` | Double-quote a `table` or `table.column` identifier; throws on invalid input. |
+| `quoteTable(ref) => string` | Quote `"table"`, or `"table" AS "alias"` for `table alias` / `table as alias`. |
+| `isFragment(v) => boolean` | Type guard for values produced by `sql\`...\`` / `raw()`. |
+| `isIdent(v) => boolean` | Type guard for values produced by `sql.ident()`. |
+| `tableDDL(schema) => string` | `CREATE TABLE IF NOT EXISTS` statement for a `TableDef`. |
+| `columnDDL(col, options?) => string` | Column definition fragment (type, constraints, default, CHECK, REFERENCES). |
+| `indexDDLs(schema) => string[]` | `CREATE [UNIQUE] INDEX IF NOT EXISTS` statements for a `TableDef`. |
+| `schemaDiff(from, to) => SchemaDiff` | Split schema changes into safe `statements` and `warnings`. |
+| `generateMigrationSql(from, to, header?) => string` | Reviewable migration script text built from `schemaDiff`. |
+| `reflectTableSchema(exec, table) => TableDef` | Read the live table structure from `PRAGMA` output. |
+| `loadTableDefSync(path) => TableDef` | Parse and validate a `TableDef` from a JSON file. |
+| `loadMigrationsSync(dir) => MigrationDef[]` | Load `.sql` / `.js` / `.cjs` migrations synchronously, sorted by file name. |
+| `loadMigrations(dir) => Promise<MigrationDef[]>` | Load `.sql` / `.js` / `.mjs` / `.cjs` migrations with `import()`. |
+| `isBusyError(e) => boolean` | True when `e` is SQLITE_BUSY (errcode 5) — retryable lock contention. |
+| `isConstraintError(e) => boolean` | True when `e` is SQLITE_CONSTRAINT (errcode 19). |
+| `SQLITE` | Frozen map of result codes: `ERROR`, `BUSY`, `LOCKED`, `READONLY`, `INTERRUPT`, `CORRUPT`, `FULL`, `CONSTRAINT`. |
+
+Types:
+
+| Signature | Description |
+|---|---|
+| `SqloOptions<B>` | Sync connection options: `path`, `open`, `readBigInts`, `enableForeignKeyConstraints`, `enableDoubleQuotedStringLiterals`, `allowExtension`, `busyTimeout`, `journalMode`, `statementCache`, `onLog`, `logLevel`, `baseColumns`. |
+| `MigrateOptions` | `{ schema?: string }` — which attached database owns the migration history. |
+| `MultiSqloOptions<B>` | `dir`, `migrations`, `options`, `fileName`, `maxOpen`. |
+| `AsyncSqloOptions<B>` | Same connection options as `SqloOptions` minus `path` / `open`. |
+| `TableDef`, `ColumnDef`, `IndexDef`, `RefAction` | Schema DSL shapes accepted by `db.define()`; `RefAction` is the foreign-key action union. |
+| `BaseColumns`, `WithBaseColumns` | Shared-column typing helpers used by `baseColumns`. |
+| `RowOf`, `InsertOf`, `PatchOf` | Row / insert / patch types inferred from a `TableDef`. |
+| `TypeToJs`, `SqliteType`, `ColumnValue`, `ColumnInputValue` | SQLite type name to JavaScript type mapping. |
+| `WhereExpr`, `WhereValue`, `WhereOps`, `OrderDir` | Query-builder condition and ordering types. |
+| `SqlFragment`, `Ident` | Opaque branded types produced by `sql` / `sql.ident`. |
+| `MigrationDef`, `MigrationStatus` | Migration definition (`name`, `up`, `down?`) and status row. |
+| `SchemaDiff` | Result shape of `schemaDiff`. |
+| `SqlOptions` | `node:sqlite` constructor options mirrored by `SqloOptions`. |
+| `SqliteErrorLike` | `Error` carrying `errcode` / `errstr`. |
+| `LogEntry`, `LogEvent`, `LogLevel` | Behaviour-logging payload, event categories and severities. |
+| `AsyncExecutor`, `AsyncTransaction` | Async execution surface and transaction handle. |
+
+## Constraints
+
+| Constraint | Detail |
+|---|---|
+| SQLite only | No other database engines; no abstraction over SQL dialects. |
+| Node.js >= 22.5.0 | Requires the `node:sqlite` built-in. Node marks it experimental; enable the flag on releases that still gate it (`--experimental-sqlite`). |
+| Synchronous API | `Sqlo` blocks the calling thread for every statement. Use `AsyncSqlo` to keep the event loop free — it does not make SQLite concurrent. |
+| Single writer | SQLite allows one writer at a time; concurrent writers surface as SQLITE_BUSY. `busyTimeout` defaults to 5000 ms; `db.transaction(fn, { retry })` retries with exponential backoff. |
+| One connection per process | Two `Sqlo` connections in one process that contend for the write lock can starve each other, because both waits run on the same thread. |
+| Explicit DDL | Tables are created only by `model.sync()`, `db.syncAll()` or `db.migrate()`. Nothing is created or altered implicitly. |
+| Migrations are up-only | `db.migrate()` runs `up` and never `down`; applied migrations are checksum-frozen. |
+| ESM only | No CommonJS entry point. `import` from `@chaeco/sqlo`. |
+| No pooling, no hooks | The only cache is the per-connection prepared-statement LRU (`statementCache`, default 128 entries). |
+| Type names are emitted verbatim | Column types are restricted to a safe character set; SQLite type affinity applies for non-standard names, which raise a `SQLO_SCHEMA_WARNING`. |
