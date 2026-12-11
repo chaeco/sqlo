@@ -356,6 +356,9 @@ export class Sqlo<const B extends BaseColumns = {}> implements Executor {
     this.#ensureOpen();
     const started = performance.now();
     this.#db.exec(sql);
+    // Node 22's cached StatementSync does not always re-expand `SELECT *`
+    // after DDL, so drop the cache whenever the schema may have changed.
+    if (SCHEMA_MUTATION_RE.test(sql)) this.#statements.clear();
     this.#log('query', `exec: ${sql}`, { sql, durationMs: performance.now() - started });
   }
 
@@ -400,6 +403,8 @@ export class Sqlo<const B extends BaseColumns = {}> implements Executor {
     const started = performance.now();
     const stmt = this.#prepareCached(sql);
     const result = stmt.run(...toBindables(params) as SQLInputValue[]);
+    if (SCHEMA_MUTATION_RE.test(sql)) this.#statements.clear();
+    this.#log('query', `run: ${sql}`, { sql, params, durationMs: performance.now() - started });
     this.#log('query', `run: ${sql}`, { sql, params, durationMs: performance.now() - started });
     return result;
   }
@@ -651,6 +656,9 @@ export class Sqlo<const B extends BaseColumns = {}> implements Executor {
     // The schema name cannot be a bound parameter — it's an identifier, so
     // it is validated and quoted; the file path is always bound.
     this.#prepareCached(`ATTACH DATABASE ? AS ${ident}`).run(path);
+    // Schema names can be reused; never hand out a statement bound to the
+    // previous attachment.
+    this.#statements.clear();
     this.#log('connection', `ATTACH database "${name}" from ${path}`);
   }
 
@@ -661,6 +669,7 @@ export class Sqlo<const B extends BaseColumns = {}> implements Executor {
   detach(name: string): void {
     this.#ensureOpen();
     this.#db.exec(`DETACH DATABASE ${quoteIdent(name)}`);
+    this.#statements.clear();
     this.#log('connection', `DETACH database "${name}"`);
   }
 
@@ -913,6 +922,11 @@ export class Sqlo<const B extends BaseColumns = {}> implements Executor {
     this.#statements.clear();
   }
 
+  /** Number of prepared statements currently cached (0 when disabled). */
+  get statementCacheSize(): number {
+    return this.#statements.size;
+  }
+
   /**
    * Open the database connection.
    *
@@ -995,7 +1009,9 @@ export class Sqlo<const B extends BaseColumns = {}> implements Executor {
     // the duplicate-column error is benign in that race.
     try {
       this.#db.exec(ensureMigrationChecksumColumnSql(schema));
+      this.#statements.clear();
     } catch (err) {
+      this.#statements.clear();
       if (!/duplicate column name/i.test((err as Error).message)) throw err;
     }
   }
@@ -1050,6 +1066,9 @@ export class Sqlo<const B extends BaseColumns = {}> implements Executor {
       }
     }
 
+    // Migrations are arbitrary DDL; never reuse a statement prepared against
+    // the pre-migration schema (Node 22 can keep a stale SELECT * column list).
+    this.#statements.clear();
     this.#prepareCached(insertMigrationRecordSql(schema)).run(m.name, ts, migrationChecksum(m));
   }
 }
@@ -1061,6 +1080,13 @@ export class Sqlo<const B extends BaseColumns = {}> implements Executor {
 // them to plain objects for friendlier DX (deep-equal, JSON, spread). Users
 // who need the raw objects can go through sqlo.raw().
 // ---------------------------------------------------------------------------
+/**
+ * Heuristic: does this SQL potentially change the schema? Used to invalidate
+ * cached statements, because Node 22's cached StatementSync can keep a stale
+ * `SELECT *` column list after ALTER TABLE.
+ */
+const SCHEMA_MUTATION_RE =
+  /\b(?:CREATE|ALTER|DROP)\s+(?:TABLE|INDEX|VIEW|TRIGGER|VIRTUAL)\b|\b(?:VACUUM|ATTACH|DETACH)\b/i;
 
 function plainRow<T extends Record<string, unknown>>(row: T | undefined): T | undefined {
   if (row === undefined) return undefined;

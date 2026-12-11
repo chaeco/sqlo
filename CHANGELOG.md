@@ -5,6 +5,19 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.8.1] - 2026-12-11
+
+0.8.0 的发布在 Node 22 测试阶段失败，**未发布到 npm**；0.8.1 包含修复，
+是可发布的版本。
+
+### Fixed
+
+- **Node 22 上预编译缓存未失效** — 缓存的 `SELECT *` 在 `ALTER TABLE` 后
+  仍返回旧列清单（Node 24 会自动重编译，Node 22 不会）。`exec()` / `run()`
+  现在识别 DDL 并清空语句缓存；迁移与 ATTACH/DETACH 也会清理。新增
+  `statementCacheSize` 便于观察。通过 `raw()` 执行的 DDL 仍需手动
+  `clearStatementCache()`。
+
 ## [0.8.0] - 2026-12-11
 
 第二轮全项目审计：修复真实场景下会导致建表失败、租户数据串库、异步事务互相

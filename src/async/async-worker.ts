@@ -96,6 +96,10 @@ const STATEMENT_CACHE_LIMIT =
     : 128;
 const statementCache = new Map<string, StatementSync>();
 
+/** Node 22 can keep a stale cached `SELECT *` column list after DDL. */
+const SCHEMA_MUTATION_RE =
+  /\b(?:CREATE|ALTER|DROP)\s+(?:TABLE|INDEX|VIEW|TRIGGER|VIRTUAL)\b|\b(?:VACUUM|ATTACH|DETACH)\b/i;
+
 function prepare(sql: string): StatementSync {
   const cached = statementCache.get(sql);
   if (cached !== undefined) {
@@ -194,6 +198,7 @@ parentPort!.on('message', (msg: WorkerRequest) => {
       case 'exec': {
         const started = LOGGING ? performance.now() : 0;
         db.exec(msg.sql);
+        if (SCHEMA_MUTATION_RE.test(msg.sql)) statementCache.clear();
         logQuery('exec', msg.sql, [], started);
         send(msg.id, true);
         break;
@@ -218,6 +223,7 @@ parentPort!.on('message', (msg: WorkerRequest) => {
         const started = LOGGING ? performance.now() : 0;
         const stmt = prepare(msg.sql);
         const result = stmt.run(...toBindables(msg.params));
+        if (SCHEMA_MUTATION_RE.test(msg.sql)) statementCache.clear();
         logQuery('run', msg.sql, msg.params, started);
         send(msg.id, true, {
           changes: result.changes,

@@ -192,7 +192,11 @@ describe('Sqlo: statement cache, journal mode, lifecycle', () => {
     db.exec('CREATE TABLE cache_t (a INTEGER)');
     db.run('INSERT INTO cache_t (a) VALUES (?)', 1);
     assert.deepEqual(db.all('SELECT * FROM cache_t'), [{ a: 1 }]);
+    assert.ok(db.statementCacheSize >= 1);
     db.exec('ALTER TABLE cache_t ADD COLUMN b TEXT');
+    // DDL invalidates: Node 22's cached StatementSync can otherwise keep the
+    // old SELECT * column list.
+    assert.equal(db.statementCacheSize, 0);
     assert.deepEqual(db.all('SELECT * FROM cache_t'), [{ a: 1, b: null }]);
     db.clearStatementCache();
     assert.deepEqual(db.all('SELECT * FROM cache_t'), [{ a: 1, b: null }]);

@@ -1975,6 +1975,10 @@ class Sqlo {
         this.#ensureOpen();
         const started = performance.now();
         this.#db.exec(sql);
+        // Node 22's cached StatementSync does not always re-expand `SELECT *`
+        // after DDL, so drop the cache whenever the schema may have changed.
+        if (SCHEMA_MUTATION_RE.test(sql))
+            this.#statements.clear();
         this.#log('query', `exec: ${sql}`, { sql, durationMs: performance.now() - started });
     }
     /**
@@ -2007,6 +2011,9 @@ class Sqlo {
         const started = performance.now();
         const stmt = this.#prepareCached(sql);
         const result = stmt.run(...toBindables(params));
+        if (SCHEMA_MUTATION_RE.test(sql))
+            this.#statements.clear();
+        this.#log('query', `run: ${sql}`, { sql, params, durationMs: performance.now() - started });
         this.#log('query', `run: ${sql}`, { sql, params, durationMs: performance.now() - started });
         return result;
     }
@@ -2246,6 +2253,9 @@ class Sqlo {
         // The schema name cannot be a bound parameter — it's an identifier, so
         // it is validated and quoted; the file path is always bound.
         this.#prepareCached(`ATTACH DATABASE ? AS ${ident}`).run(path);
+        // Schema names can be reused; never hand out a statement bound to the
+        // previous attachment.
+        this.#statements.clear();
         this.#log('connection', `ATTACH database "${name}" from ${path}`);
     }
     /**
@@ -2255,6 +2265,7 @@ class Sqlo {
     detach(name) {
         this.#ensureOpen();
         this.#db.exec(`DETACH DATABASE ${quoteIdent(name)}`);
+        this.#statements.clear();
         this.#log('connection', `DETACH database "${name}"`);
     }
     // ---- Schema & Model ----
@@ -2470,6 +2481,10 @@ class Sqlo {
     clearStatementCache() {
         this.#statements.clear();
     }
+    /** Number of prepared statements currently cached (0 when disabled). */
+    get statementCacheSize() {
+        return this.#statements.size;
+    }
     /**
      * Open the database connection.
      *
@@ -2548,8 +2563,10 @@ class Sqlo {
         // the duplicate-column error is benign in that race.
         try {
             this.#db.exec(ensureMigrationChecksumColumnSql(schema));
+            this.#statements.clear();
         }
         catch (err) {
+            this.#statements.clear();
             if (!/duplicate column name/i.test(err.message))
                 throw err;
         }
@@ -2593,6 +2610,9 @@ class Sqlo {
                     'The synchronous Sqlo.migrate() cannot await it — use a synchronous up() or AsyncSqlo.migrate().');
             }
         }
+        // Migrations are arbitrary DDL; never reuse a statement prepared against
+        // the pre-migration schema (Node 22 can keep a stale SELECT * column list).
+        this.#statements.clear();
         this.#prepareCached(insertMigrationRecordSql(schema)).run(m.name, ts, migrationChecksum(m));
     }
 }
@@ -2603,6 +2623,12 @@ class Sqlo {
 // them to plain objects for friendlier DX (deep-equal, JSON, spread). Users
 // who need the raw objects can go through sqlo.raw().
 // ---------------------------------------------------------------------------
+/**
+ * Heuristic: does this SQL potentially change the schema? Used to invalidate
+ * cached statements, because Node 22's cached StatementSync can keep a stale
+ * `SELECT *` column list after ALTER TABLE.
+ */
+const SCHEMA_MUTATION_RE = /\b(?:CREATE|ALTER|DROP)\s+(?:TABLE|INDEX|VIEW|TRIGGER|VIRTUAL)\b|\b(?:VACUUM|ATTACH|DETACH)\b/i;
 function plainRow(row) {
     if (row === undefined)
         return undefined;

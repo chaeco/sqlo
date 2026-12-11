@@ -666,7 +666,7 @@ db.transaction(() => {
 
 ### 预编译语句与缓存
 
-SQL 编译在小查询的成本中占比很高。每个 `Sqlo` 连接维护一个按 SQL 键控的 LRU 预编译语句缓存（默认 `128` 条；`statementCache: 0` 关闭，`db.clearStatementCache()` 手动清空）。SQLite 会在 DDL 变更后自动重新预编译缓存语句，因此 `exec('ALTER TABLE ...')` 后无需手动失效。异步 worker 持有同样的缓存，选项名一致。
+SQL 编译在小查询的成本中占比很高。每个 `Sqlo` 连接维护一个按 SQL 键控的 LRU 预编译语句缓存（默认 `128` 条；`statementCache: 0` 关闭，`db.clearStatementCache()` 手动清空，`db.statementCacheSize` 查看当前条数）。`exec()` / `run()` 会识别 DDL 并自动失效缓存——Node 22 的缓存 `StatementSync` 在 `ALTER TABLE` 后可能保留旧的 `SELECT *` 列清单。通过 `raw()` 执行的 DDL 不会触发检测，请自行调用 `clearStatementCache()`。异步 worker 持有同样的缓存，选项名一致。
 
 ### 大批量插入分块
 

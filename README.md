@@ -741,9 +741,12 @@ backoff keep the event loop free.
 SQL compilation is a large share of a small query's cost. Every `Sqlo`
 connection keeps an LRU cache of prepared statements keyed by SQL (default
 `128` entries; `statementCache: 0` disables it, `db.clearStatementCache()`
-drops it). SQLite transparently re‑prepares a cached statement after DDL, so
-`exec('ALTER TABLE ...')` does not require manual invalidation. The async
-worker keeps its own cache with the same option.
+drops it, `db.statementCacheSize` reports the current entry count).
+`exec()` / `run()` detect DDL and clear the cache automatically — Node 22's
+cached `StatementSync` can otherwise keep a stale `SELECT *` column list after
+`ALTER TABLE`. DDL issued through `raw()` bypasses that detection; call
+`clearStatementCache()` yourself in that case. The async worker keeps its own
+cache with the same option.
 
 ### Batching large inserts
 

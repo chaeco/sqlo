@@ -739,6 +739,8 @@ declare class Sqlo<const B extends BaseColumns = {}> implements Executor {
      * Statements are re-prepared lazily on next use.
      */
     clearStatementCache(): void;
+    /** Number of prepared statements currently cached (0 when disabled). */
+    get statementCacheSize(): number;
     /**
      * Open the database connection.
      *
