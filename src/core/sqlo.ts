@@ -2,7 +2,7 @@
  * Sqlo — the core class wrapping a `node:sqlite` DatabaseSync instance.
  */
 
-import { DatabaseSync, type DatabaseSync as DatabaseSyncType } from 'node:sqlite';
+import { DatabaseSync, type DatabaseSync as DatabaseSyncType, type StatementSync } from 'node:sqlite';
 
 type SQLInputValue = number | bigint | string | Uint8Array | null;
 import type { TableDef, MigrationDef, MigrationStatus, RowOf, InsertOf, PatchOf, BaseColumns, WithBaseColumns } from '../schema/types';
@@ -13,8 +13,13 @@ import { quoteIdent } from '../query/sql';
 import {
   ensureMigrationTableSql,
   migrationTableExistsSql,
+  migrationTableInfoSql,
+  ensureMigrationChecksumColumnSql,
   getAppliedMigrationsSql,
+  getAppliedChecksumsSql,
+  backfillChecksumSql,
   insertMigrationRecordSql,
+  migrationChecksum,
   computePending,
 } from '../migration/migration';
 import { isBusyError } from './error';
@@ -43,10 +48,18 @@ export type SqliteJournalMode =
   | 'WAL'
   | 'OFF';
 
-/** Runtime whitelist for `journalMode` — it is interpolated into a PRAGMA. */
+/**
+ * Runtime whitelist for `journalMode` — it is interpolated into a PRAGMA.
+ * Exported so the async layer validates exactly the same set.
+ */
 const JOURNAL_MODES = new Set<SqliteJournalMode>([
   'DELETE', 'TRUNCATE', 'PERSIST', 'MEMORY', 'WAL', 'OFF',
 ]);
+
+/** Narrow an unknown value to a supported journal mode. */
+export function isSqliteJournalMode(value: unknown): value is SqliteJournalMode {
+  return typeof value === 'string' && JOURNAL_MODES.has(value as SqliteJournalMode);
+}
 
 export interface SqloOptions<B extends BaseColumns = BaseColumns> {
   path?: string;
@@ -63,11 +76,20 @@ export interface SqloOptions<B extends BaseColumns = BaseColumns> {
   busyTimeout?: number;
   /**
    * Journal mode applied via `PRAGMA journal_mode` on open.
-   * Defaults to SQLite's own default (`DELETE`). Use `'WAL'` for concurrent
-   * read/write workloads; WAL is persistent on file databases but a no-op on
+   * Defaults to SQLite's default, which is `DELETE` for a new database —
+   * but the mode is a persistent property of the file, so an existing WAL
+   * database stays in WAL unless you pass `journalMode: 'DELETE'`
+   * explicitly. Use `'WAL'` for concurrent read/write workloads; a no-op on
    * `:memory:` databases (they are always in-memory journaling).
    */
   journalMode?: SqliteJournalMode;
+  /**
+   * Maximum number of prepared statements kept in the per-connection LRU
+   * cache. Prepared statements are expensive to compile and are reused
+   * automatically by `all` / `get` / `run` / `prepare` and by every model
+   * operation. Defaults to `128`; pass `0` to disable caching.
+   */
+  statementCache?: number;
   /**
    * Behaviour logging window. Provide a callback to observe what Sqlo does —
    * queries, transactions, schema operations, connection lifecycle. Logging
@@ -137,6 +159,13 @@ export class Sqlo<const B extends BaseColumns = {}> implements Executor {
    */
   #models: Array<{ sync(): void }> = [];
   #closed = false;
+  /** LRU cache of prepared statements, most-recently used last. */
+  readonly #statements = new Map<string, StatementSync>();
+  readonly #maxStatements: number;
+  /** True when `journalMode` was passed explicitly (including `DELETE`). */
+  readonly #journalModeExplicit: boolean;
+  /** Index names already declared on this connection: name → schema/table. */
+  readonly #indexOwners = new Map<string, string>();
   /** Re-entry guard: prevents an `onLog` callback from triggering new log events. */
   #logging = false;
 
@@ -152,12 +181,26 @@ export class Sqlo<const B extends BaseColumns = {}> implements Executor {
     const opts: SqloOptions<B> = typeof options === 'string' ? { path: options } : { ...options };
     const path = opts.path ?? ':memory:';
 
-    if (opts.journalMode !== undefined && !JOURNAL_MODES.has(opts.journalMode)) {
+    if (opts.journalMode !== undefined && !isSqliteJournalMode(opts.journalMode)) {
       throw new Error(
         `Invalid journalMode: "${String(opts.journalMode)}". ` +
-        `Expected one of: ${[...JOURNAL_MODES].join(', ')}.`,
+        `Expected one of: ${[...JOURNAL_MODES].join(', ')}.`
       );
     }
+
+    const busyTimeout = opts.busyTimeout ?? 5000;
+    if (!Number.isInteger(busyTimeout) || busyTimeout < 0) {
+      throw new Error(`Invalid busyTimeout: ${String(opts.busyTimeout)}. Expected an integer >= 0.`);
+    }
+
+    const statementCache = opts.statementCache ?? 128;
+    if (!Number.isInteger(statementCache) || statementCache < 0) {
+      throw new Error(
+        `Invalid statementCache: ${String(opts.statementCache)}. Expected an integer >= 0.`
+      );
+    }
+    this.#maxStatements = statementCache;
+    this.#journalModeExplicit = opts.journalMode !== undefined;
 
     this.#options = {
       path,
@@ -170,8 +213,9 @@ export class Sqlo<const B extends BaseColumns = {}> implements Executor {
       // SQLite's own default is 0, which makes any concurrent writer fail
       // with SQLITE_BUSY instantly. Callers who want the raw fail-fast
       // behaviour can pass `busyTimeout: 0` explicitly.
-      busyTimeout: opts.busyTimeout ?? 5000,
+      busyTimeout,
       journalMode: opts.journalMode ?? 'DELETE',
+      statementCache,
       logLevel: opts.logLevel ?? 'warn',
       ...(opts.onLog !== undefined ? { onLog: opts.onLog } : {}),
     };
@@ -189,7 +233,10 @@ export class Sqlo<const B extends BaseColumns = {}> implements Executor {
       if (this.#options.busyTimeout > 0) {
         this.#db.exec(`PRAGMA busy_timeout = ${this.#options.busyTimeout}`);
       }
-      if (opts.journalMode !== undefined && opts.journalMode !== 'DELETE') {
+      // An explicit journal mode — including DELETE — is always applied:
+      // the mode is persisted in the file, so a no-op here would leave a
+      // WAL database in WAL when the caller asked for DELETE.
+      if (this.#journalModeExplicit) {
         this.#db.exec(`PRAGMA journal_mode = ${this.#options.journalMode}`);
       }
 
@@ -225,7 +272,7 @@ export class Sqlo<const B extends BaseColumns = {}> implements Executor {
    */
   get version(): string {
     this.#ensureOpen();
-    const row = this.#db.prepare('SELECT sqlite_version() AS v').get() as { v: string };
+    const row = this.#prepareCached('SELECT sqlite_version() AS v').get() as { v: string };
     return row.v;
   }
 
@@ -244,7 +291,7 @@ export class Sqlo<const B extends BaseColumns = {}> implements Executor {
    */
   databaseList(): Array<{ name: string; file: string }> {
     this.#ensureOpen();
-    const rows = this.#db.prepare('PRAGMA database_list').all() as Array<{
+    const rows = this.#prepareCached('PRAGMA database_list').all() as Array<{
       name: string;
       file: string;
     }>;
@@ -276,8 +323,9 @@ export class Sqlo<const B extends BaseColumns = {}> implements Executor {
     const sql = schema
       ? `SELECT 1 FROM ${quoteIdent(schema)}.sqlite_master WHERE type = 'table' AND tbl_name = ?`
       : 'SELECT 1 FROM sqlite_master WHERE type = \'table\' AND tbl_name = ?';
-    const row = this.#db.prepare(sql).get(table) as { 1: number } | undefined;
-    return row !== undefined;  }
+    const row = this.#prepareCached(sql).get(table) as { 1: number } | undefined;
+    return row !== undefined;
+  }
 
   /**
    * Create an online backup of the current database to another file.
@@ -291,8 +339,11 @@ export class Sqlo<const B extends BaseColumns = {}> implements Executor {
    */
   backup(target: string): void {
     this.#ensureOpen();
+    if (this.#txDepth > 0) {
+      throw new Error('backup() cannot run inside a transaction — SQLite cannot VACUUM inside a transaction.');
+    }
     const started = performance.now();
-    this.#db.prepare('VACUUM INTO ?').run(target);
+    this.#prepareCached('VACUUM INTO ?').run(target);
     this.#log('connection', `backup to ${target}`, { detail: `took ${(performance.now() - started).toFixed(1)}ms` });
   }
 
@@ -317,7 +368,7 @@ export class Sqlo<const B extends BaseColumns = {}> implements Executor {
   ): T[] {
     this.#ensureOpen();
     const started = performance.now();
-    const stmt = this.#db.prepare(sql);
+    const stmt = this.#prepareCached(sql);
     const rows = plainRows(stmt.all(...toBindables(params) as SQLInputValue[]) as T[]);
     this.#log('query', `all: ${sql}`, { sql, params, durationMs: performance.now() - started });
     return rows;
@@ -332,7 +383,7 @@ export class Sqlo<const B extends BaseColumns = {}> implements Executor {
   ): T | undefined {
     this.#ensureOpen();
     const started = performance.now();
-    const stmt = this.#db.prepare(sql);
+    const stmt = this.#prepareCached(sql);
     const row = plainRow(stmt.get(...toBindables(params) as SQLInputValue[]) as T | undefined);
     this.#log('query', `get: ${sql}`, { sql, params, durationMs: performance.now() - started });
     return row;
@@ -347,7 +398,7 @@ export class Sqlo<const B extends BaseColumns = {}> implements Executor {
   ): { changes: number | bigint; lastInsertRowid: number | bigint } {
     this.#ensureOpen();
     const started = performance.now();
-    const stmt = this.#db.prepare(sql);
+    const stmt = this.#prepareCached(sql);
     const result = stmt.run(...toBindables(params) as SQLInputValue[]);
     this.#log('query', `run: ${sql}`, { sql, params, durationMs: performance.now() - started });
     return result;
@@ -362,7 +413,7 @@ export class Sqlo<const B extends BaseColumns = {}> implements Executor {
     run(...params: unknown[]): { changes: number | bigint; lastInsertRowid: number | bigint };
   } {
     this.#ensureOpen();
-    const stmt = this.#db.prepare(sql);
+    const stmt = this.#prepareCached(sql);
     const self = this;
     return {
       all(...params: unknown[]): Record<string, unknown>[] {
@@ -522,6 +573,10 @@ export class Sqlo<const B extends BaseColumns = {}> implements Executor {
           this.#log('transaction', 'ROLLBACK transaction', { level: 'warn' });
         } else {
           this.#db.exec(`ROLLBACK TO SAVEPOINT "sqlo_sp_${entryDepth}"`);
+          // ROLLBACK TO keeps the savepoint on the stack; RELEASE pops it.
+          // Without this, a transaction that retries nested work would
+          // accumulate savepoints for the life of the outer transaction.
+          this.#db.exec(`RELEASE SAVEPOINT "sqlo_sp_${entryDepth}"`);
           this.#log('transaction', `ROLLBACK TO SAVEPOINT (depth ${entryDepth})`, { level: 'warn' });
         }
       } catch {
@@ -553,6 +608,7 @@ export class Sqlo<const B extends BaseColumns = {}> implements Executor {
           this.#log('transaction', 'ROLLBACK transaction after failed COMMIT', { level: 'warn' });
         } else {
           this.#db.exec(`ROLLBACK TO SAVEPOINT "sqlo_sp_${entryDepth}"`);
+          this.#db.exec(`RELEASE SAVEPOINT "sqlo_sp_${entryDepth}"`);
           this.#log('transaction', `ROLLBACK TO SAVEPOINT (depth ${entryDepth}) after failed RELEASE`, { level: 'warn' });
         }
       } catch {
@@ -594,7 +650,7 @@ export class Sqlo<const B extends BaseColumns = {}> implements Executor {
     const ident = quoteIdent(name);
     // The schema name cannot be a bound parameter — it's an identifier, so
     // it is validated and quoted; the file path is always bound.
-    this.#db.prepare(`ATTACH DATABASE ? AS ${ident}`).run(path);
+    this.#prepareCached(`ATTACH DATABASE ? AS ${ident}`).run(path);
     this.#log('connection', `ATTACH database "${name}" from ${path}`);
   }
 
@@ -659,6 +715,27 @@ export class Sqlo<const B extends BaseColumns = {}> implements Executor {
       );
     }
 
+    // SQLite index names live in a schema-wide namespace. Two tables that
+    // declare the same index name would compile to `CREATE INDEX IF NOT
+    // EXISTS` and the second index would silently never be created — a
+    // missing index is invisible until the query plan degrades in production.
+    if (merged.indexes) {
+      const dot = merged.name.indexOf('.');
+      const schemaNamespace = dot > 0 ? merged.name.slice(0, dot) : 'main';
+      for (const index of merged.indexes) {
+        const key = `${schemaNamespace}.${index.name}`;
+        const owner = this.#indexOwners.get(key);
+        if (owner !== undefined && owner !== merged.name) {
+          throw new Error(
+            `Index name "${index.name}" is already used by table "${owner}" in schema ` +
+            `"${schemaNamespace}". SQLite index names are per-schema — reusing one ` +
+            'would silently skip creating the second index.',
+          );
+        }
+        this.#indexOwners.set(key, merged.name);
+      }
+    }
+
     const model = new Model<
       RowOf<WithBaseColumns<S, B>>,
       InsertOf<WithBaseColumns<S, B>>,
@@ -706,9 +783,39 @@ export class Sqlo<const B extends BaseColumns = {}> implements Executor {
   migrate(migrations: MigrationDef[], options?: MigrateOptions): MigrationDef[] {
     this.#ensureOpen();
     const schema = options?.schema ?? 'main';
+    // Duplicate names would make the second migration silently skip (the
+    // version table already records the first one as applied).
+    const seen = new Set<string>();
+    for (const m of migrations) {
+      if (typeof m.name !== 'string' || m.name.length === 0) {
+        throw new Error('Every migration must have a non-empty name.');
+      }
+      if (seen.has(m.name)) {
+        throw new Error(`Duplicate migration name: "${m.name}".`);
+      }
+      seen.add(m.name);
+    }
     this.#ensureMigrationTable(schema);
+    this.#ensureMigrationChecksumColumn(schema);
 
     const applied = this.#getAppliedMigrations(schema);
+    const storedChecksums = this.#getAppliedChecksums(schema);
+    // Drift detection: reject an edited migration before running anything.
+    // Rows written before checksums existed are backfilled once (best effort).
+    for (const m of migrations) {
+      if (!applied.has(m.name)) continue;
+      const current = migrationChecksum(m);
+      const stored = storedChecksums.get(m.name);
+      if (stored === null || stored === undefined) {
+        this.#backfillChecksum(m.name, current, schema);
+      } else if (stored !== current) {
+        throw new Error(
+          `Migration "${m.name}" changed after it was applied (checksum mismatch). ` +
+          'Applied migrations must stay immutable.',
+        );
+      }
+    }
+
     const pending = computePending(migrations, applied);
 
     const freshlyApplied: MigrationDef[] = [];
@@ -781,11 +888,29 @@ export class Sqlo<const B extends BaseColumns = {}> implements Executor {
    * Close the database connection.
    */
   close(): void {
+    if (this.#txDepth > 0) {
+      // Letting the driver abort the transaction here would leave the
+      // caller's `transaction()` block believing it can still COMMIT — and
+      // a reopen would make that COMMIT fail with an opaque SQLite error.
+      throw new Error('Cannot close the database inside a transaction — commit or roll back first.');
+    }
     if (!this.#closed) {
+      // Cached statements are finalized by the driver on close; drop the
+      // references so a later open() never hands out a dead statement.
+      this.#statements.clear();
       this.#db.close();
       this.#closed = true;
       this.#log('connection', 'close database');
     }
+  }
+
+  /**
+   * Drop every cached prepared statement. Useful after bulk DDL performed
+   * through `raw()` when you want to release statement memory immediately.
+   * Statements are re-prepared lazily on next use.
+   */
+  clearStatementCache(): void {
+    this.#statements.clear();
   }
 
   /**
@@ -799,12 +924,17 @@ export class Sqlo<const B extends BaseColumns = {}> implements Executor {
   open(): void {
     if (!this.#db.isOpen) {
       this.#db.open();
+      // Statements from the previous connection generation are dead.
+      this.#statements.clear();
       // Re-apply connection PRAGMAs — the constructor skips them when opened
       // with `open: false` (node:sqlite rejects exec on a closed connection).
       if (this.#options.busyTimeout > 0) {
         this.#db.exec(`PRAGMA busy_timeout = ${this.#options.busyTimeout}`);
       }
-      if (this.#options.journalMode !== 'DELETE') {
+      // Only an explicit journalMode is re-applied; the mode is persisted
+      // in the file, so re-running the PRAGMA would surprise a caller who
+      // deliberately changed it out-of-band. An explicit DELETE does apply.
+      if (this.#journalModeExplicit) {
         this.#db.exec(`PRAGMA journal_mode = ${this.#options.journalMode}`);
       }
       this.#log('connection', `open database ${this.#options.path === ':memory:' ? '(in-memory)' : this.#options.path}`);
@@ -826,22 +956,76 @@ export class Sqlo<const B extends BaseColumns = {}> implements Executor {
     }
   }
 
+  /**
+   * Return a prepared statement from the per-connection LRU cache, compiling
+   * it on first use. Compilation is a substantial part of a small query's
+   * cost; reusing the statement is the single largest ORM-level speedup.
+   * SQLite transparently re-prepares a cached statement if the schema
+   * changes, so DDL through `exec()`/`raw()` stays safe.
+   */
+  #prepareCached(sql: string): StatementSync {
+    const cached = this.#statements.get(sql);
+    if (cached !== undefined) {
+      // LRU touch: delete + set moves the entry to the newest position.
+      this.#statements.delete(sql);
+      this.#statements.set(sql, cached);
+      return cached;
+    }
+    const statement = this.#db.prepare(sql);
+    if (this.#maxStatements > 0) {
+      while (this.#statements.size >= this.#maxStatements) {
+        // `maxStatements > 0`, so the map is non-empty here.
+        this.#statements.delete(this.#statements.keys().next().value!);
+      }
+      this.#statements.set(sql, statement);
+    }
+    return statement;
+  }
+
   #ensureMigrationTable(schema: string): void {
     this.#db.exec(ensureMigrationTableSql(schema));
   }
 
+  #ensureMigrationChecksumColumn(schema: string): void {
+    const columns = this.#prepareCached(migrationTableInfoSql(schema)).all() as { name: string }[];
+    if (columns.some((column) => column.name === 'checksum')) return;
+    // Version tables created by older versions lack the column; add it
+    // once. Nullable, so existing rows stay valid until backfilled.
+    // A concurrent migrator may add it between the check and the ALTER —
+    // the duplicate-column error is benign in that race.
+    try {
+      this.#db.exec(ensureMigrationChecksumColumnSql(schema));
+    } catch (err) {
+      if (!/duplicate column name/i.test((err as Error).message)) throw err;
+    }
+  }
+
   #migrationTableExists(schema: string): boolean {
-    const row = this.#db.prepare(migrationTableExistsSql(schema)).get() as { ok: number } | undefined;
+    const row = this.#prepareCached(migrationTableExistsSql(schema)).get() as { ok: number } | undefined;
     return row !== undefined;
   }
 
   #getAppliedMigrations(schema: string): Map<string, string> {
-    const rows = this.#db.prepare(getAppliedMigrationsSql(schema)).all() as { name: string; applied_at: string }[];
+    const rows = this.#prepareCached(getAppliedMigrationsSql(schema)).all() as { name: string; applied_at: string }[];
     const map = new Map<string, string>();
     for (const row of rows) {
       map.set(row.name, row.applied_at);
     }
     return map;
+  }
+
+  #getAppliedChecksums(schema: string): Map<string, string | null> {
+    const rows = this.#prepareCached(getAppliedChecksumsSql(schema)).all() as {
+      name: string;
+      checksum: string | null;
+    }[];
+    const map = new Map<string, string | null>();
+    for (const row of rows) map.set(row.name, row.checksum);
+    return map;
+  }
+
+  #backfillChecksum(name: string, checksum: string, schema: string): void {
+    this.#prepareCached(backfillChecksumSql(schema)).run(checksum, name);
   }
 
   #applyMigration(m: MigrationDef, schema: string): void {
@@ -866,7 +1050,7 @@ export class Sqlo<const B extends BaseColumns = {}> implements Executor {
       }
     }
 
-    this.#db.prepare(insertMigrationRecordSql(schema)).run(m.name, ts);
+    this.#prepareCached(insertMigrationRecordSql(schema)).run(m.name, ts, migrationChecksum(m));
   }
 }
 

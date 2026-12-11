@@ -79,7 +79,9 @@ type BaseColumns = Record<string, ColumnDef<string>>;
  * schema's own columns priority on name collisions:
  * `columns: { ...base, ...schema.columns }`.
  */
-type WithBaseColumns<S extends TableDef, B extends BaseColumns> = TableDef<Omit<B, keyof S['columns']> & S['columns']> & Pick<S, 'name'>;
+type WithBaseColumns<S extends TableDef, B extends BaseColumns> = TableDef<Omit<B, keyof S['columns']> & S['columns']> & Omit<S, 'columns' | 'comment'> & {
+    comment?: NonNullable<S['comment']>;
+};
 interface TypeToJs {
     INTEGER: number;
     REAL: number;
@@ -107,42 +109,51 @@ interface TypeToJs {
     TIMESTAMP: string;
 }
 type ColumnValue<D extends ColumnDef<string>> = D['type'] extends keyof TypeToJs ? TypeToJs[D['type']] : string;
+/**
+ * Value accepted when *writing* a column. Almost always identical to
+ * `ColumnValue`, except BOOLEAN columns: SQLite stores them as INTEGER, so
+ * rows read back as `number`, but inserts/updates accept `true`/`false` too
+ * (they are normalized to 1/0 at the binding boundary).
+ */
+type ColumnInputValue<D extends ColumnDef<string>> = D['type'] extends 'BOOLEAN' ? ColumnValue<D> | boolean : ColumnValue<D>;
 type IsNullable<D extends ColumnDef<string>> = D['notNull'] extends true ? false : D['primaryKey'] extends true ? false : D['autoIncrement'] extends true ? false : true;
 type HasProp<O, K extends PropertyKey> = K extends keyof O ? true : false;
-type IsRequiredInInput<D extends ColumnDef<string>> = D['autoIncrement'] extends true ? false : D['primaryKey'] extends true ? (D['autoIncrement'] extends true ? false : true) : IsNullable<D> extends true ? false : HasProp<D, 'default'> extends true ? false : true;
+type IsRequiredInInput<D extends ColumnDef<string>, WithoutRowId = undefined> = D['autoIncrement'] extends true ? false : D['primaryKey'] extends true ? (WithoutRowId extends true ? true : (D['type'] extends 'INTEGER' ? false : true)) : IsNullable<D> extends true ? false : HasProp<D, 'default'> extends true ? false : true;
 type ColumnRowValue<D extends ColumnDef<string>> = IsNullable<D> extends true ? ColumnValue<D> | null : ColumnValue<D>;
-type ColumnPatchValue<D extends ColumnDef<string>> = IsNullable<D> extends true ? ColumnValue<D> | null | undefined : ColumnValue<D> | undefined;
+type ColumnPatchValue<D extends ColumnDef<string>> = IsNullable<D> extends true ? ColumnInputValue<D> | null | undefined : ColumnInputValue<D> | undefined;
 type RowOf<S extends TableDef> = {
     [K in keyof S['columns']]: ColumnRowValue<S['columns'][K]>;
 };
 type InsertOf<S extends TableDef> = {
-    [K in keyof S['columns'] as IsRequiredInInput<S['columns'][K]> extends true ? K : never]: ColumnValue<S['columns'][K]>;
+    [K in keyof S['columns'] as IsRequiredInInput<S['columns'][K], S['withoutRowId']> extends true ? K : never]: ColumnInputValue<S['columns'][K]>;
 } & {
-    [K in keyof S['columns'] as IsRequiredInInput<S['columns'][K]> extends true ? never : K]?: IsNullable<S['columns'][K]> extends true ? ColumnValue<S['columns'][K]> | null : ColumnValue<S['columns'][K]>;
+    [K in keyof S['columns'] as IsRequiredInInput<S['columns'][K], S['withoutRowId']> extends true ? never : K]?: IsNullable<S['columns'][K]> extends true ? ColumnInputValue<S['columns'][K]> | null : ColumnInputValue<S['columns'][K]>;
 } & {};
 type PatchOf<S extends TableDef> = {
     [K in keyof S['columns'] as S['columns'][K]['autoIncrement'] extends true ? never : K]?: ColumnPatchValue<S['columns'][K]>;
 };
+/** Scalar WHERE value: the column's JS type, or a boolean for BOOLEAN columns. */
+type WhereScalar<T> = T | boolean;
 interface WhereOps<T> {
-    eq?: T;
-    ne?: T;
-    gt?: T;
-    gte?: T;
-    lt?: T;
-    lte?: T;
+    eq?: WhereScalar<T>;
+    ne?: WhereScalar<T>;
+    gt?: WhereScalar<T>;
+    gte?: WhereScalar<T>;
+    lt?: WhereScalar<T>;
+    lte?: WhereScalar<T>;
     like?: string;
     notLike?: string;
     glob?: string;
     notGlob?: string;
-    in?: readonly T[];
-    notIn?: readonly T[];
-    between?: readonly [T, T];
+    in?: readonly WhereScalar<T>[];
+    notIn?: readonly WhereScalar<T>[];
+    between?: readonly [WhereScalar<T>, WhereScalar<T>];
     is?: unknown;
     isNot?: unknown;
     isNull?: boolean;
     notNull?: boolean;
 }
-type WhereValue<T> = T | null | readonly T[] | WhereOps<T>;
+type WhereValue<T> = WhereScalar<T> | null | readonly WhereScalar<T>[] | WhereOps<T>;
 type WhereExpr<T> = {
     [K in keyof T]?: WhereValue<T[K]>;
 };
@@ -213,7 +224,7 @@ declare class QueryBuilder<Row extends Record<string, unknown> = Record<string, 
      * Restrict the SELECT to the given columns (quoted as identifiers).
      * Calling with no arguments resets to `SELECT *`.
      */
-    select(...cols: string[]): this;
+    select(...cols: (string | SqlFragment)[]): this;
     /** Emit `SELECT DISTINCT` to de-duplicate result rows. */
     distinct(): this;
     /** INNER JOIN `table` on a `sql\`...\`` ON clause. */
@@ -241,7 +252,7 @@ declare class QueryBuilder<Row extends Record<string, unknown> = Record<string, 
      */
     raw(fragment: SqlFragment | string): this;
     /** GROUP BY the given columns (quoted as identifiers). */
-    groupBy(...cols: string[]): this;
+    groupBy(...cols: (string | SqlFragment)[]): this;
     /** HAVING condition on aggregated groups — same shapes as `where()`. */
     having(cond: WhereExpr<Row> | SqlFragment): this;
     /**
@@ -476,11 +487,20 @@ interface SqloOptions<B extends BaseColumns = BaseColumns> {
     busyTimeout?: number;
     /**
      * Journal mode applied via `PRAGMA journal_mode` on open.
-     * Defaults to SQLite's own default (`DELETE`). Use `'WAL'` for concurrent
-     * read/write workloads; WAL is persistent on file databases but a no-op on
+     * Defaults to SQLite's default, which is `DELETE` for a new database —
+     * but the mode is a persistent property of the file, so an existing WAL
+     * database stays in WAL unless you pass `journalMode: 'DELETE'`
+     * explicitly. Use `'WAL'` for concurrent read/write workloads; a no-op on
      * `:memory:` databases (they are always in-memory journaling).
      */
     journalMode?: SqliteJournalMode;
+    /**
+     * Maximum number of prepared statements kept in the per-connection LRU
+     * cache. Prepared statements are expensive to compile and are reused
+     * automatically by `all` / `get` / `run` / `prepare` and by every model
+     * operation. Defaults to `128`; pass `0` to disable caching.
+     */
+    statementCache?: number;
     /**
      * Behaviour logging window. Provide a callback to observe what Sqlo does —
      * queries, transactions, schema operations, connection lifecycle. Logging
@@ -714,6 +734,12 @@ declare class Sqlo<const B extends BaseColumns = {}> implements Executor {
      */
     close(): void;
     /**
+     * Drop every cached prepared statement. Useful after bulk DDL performed
+     * through `raw()` when you want to release statement memory immediately.
+     * Statements are re-prepared lazily on next use.
+     */
+    clearStatementCache(): void;
+    /**
      * Open the database connection.
      *
      * Required after constructing with `{ open: false }`; also reopens a
@@ -804,7 +830,12 @@ declare class MultiSqlo<const B extends BaseColumns = {}> {
      */
     close(userId: string): void;
     /**
-     * Close every open user database and clear the cache.
+     * Close every open user database.
+     *
+     * Every instance is attempted. An instance that cannot close (e.g. it
+     * still has an open transaction) stays in the cache so the caller can
+     * retry after fixing the cause — a failed close must not leak a
+     * connection outside the pool.
      */
     closeAll(): void;
     /**
@@ -909,7 +940,16 @@ declare function isIdent(v: unknown): v is Ident;
  * @returns A fragment like `TEXT NOT NULL DEFAULT 'draft'` or
  *   `INTEGER PRIMARY KEY AUTOINCREMENT`.
  */
-declare function columnDDL(col: ColumnDef<string>): string;
+interface ColumnDDLOptions {
+    /**
+     * Omit the column-level PRIMARY KEY clause. Used when a table has a
+     * composite primary key: SQLite only accepts a table-level constraint in
+     * that case. AUTOINCREMENT is impossible without PRIMARY KEY and is
+     * therefore omitted too (validation rejects that combination earlier).
+     */
+    omitPrimaryKey?: boolean;
+}
+declare function columnDDL(col: ColumnDef<string>, options?: ColumnDDLOptions): string;
 /**
  * Generate a `CREATE TABLE IF NOT EXISTS` statement from a table definition.
  * Columns, table-level CHECK constraints, `STRICT` and `WITHOUT ROWID`
@@ -1150,8 +1190,8 @@ declare class AsyncQueryBuilder<Row extends Record<string, unknown> = Record<str
      * @param table Table name to query (`"table"` or `"schema.table"`).
      */
     constructor(exec: AsyncExecutor, table: string);
-    /** Restrict the SELECT to the given columns (quoted as identifiers). */
-    select(...cols: string[]): this;
+    /** Restrict the SELECT to columns (quoted) or SQL fragments (aliases, aggregates). */
+    select(...cols: (string | SqlFragment)[]): this;
     /** Emit `SELECT DISTINCT` to de-duplicate result rows. */
     distinct(): this;
     /** INNER JOIN `table` on a `sql\`...\`` ON clause. */
@@ -1168,8 +1208,8 @@ declare class AsyncQueryBuilder<Row extends Record<string, unknown> = Record<str
     orWhere(cond: WhereExpr<Row> | SqlFragment): this;
     /** Append a raw SQL fragment as an AND condition (no param binding). */
     raw(fragment: SqlFragment | string): this;
-    /** GROUP BY the given columns (quoted as identifiers). */
-    groupBy(...cols: string[]): this;
+    /** GROUP BY columns (quoted) or SQL fragments (expressions). */
+    groupBy(...cols: (string | SqlFragment)[]): this;
     /** HAVING condition on aggregated groups — same shapes as `where()`. */
     having(cond: WhereExpr<Row> | SqlFragment): this;
     /** ORDER BY a column (quoted) or a `sql\`...\`` fragment, with direction. */
@@ -1333,11 +1373,24 @@ interface AsyncSqloOptions<B extends BaseColumns = BaseColumns> {
      */
     busyTimeout?: number | undefined;
     /**
+     * Maximum number of prepared statements cached inside the worker.
+     * Defaults to `128`; pass `0` to disable caching.
+     */
+    statementCache?: number | undefined;
+    /**
      * Journal mode applied via `PRAGMA journal_mode` on open. Defaults to
-     * SQLite's own default (`DELETE`). Use `'WAL'` for concurrent read/write
-     * workloads.
+     * SQLite's default; pass `'DELETE'` explicitly to revert a persistent
+     * WAL file. Use `'WAL'` for concurrent read/write workloads.
      */
     journalMode?: SqliteJournalMode | undefined;
+    /**
+     * Behaviour logging window — the async mirror of `SqloOptions.onLog`.
+     * Query/transaction/connection events are emitted inside the worker and
+     * forwarded to this callback on the main thread.
+     */
+    onLog?: (entry: LogEntry) => void;
+    /** Minimum level emitted through `onLog`. Defaults to `'warn'`. */
+    logLevel?: LogLevel;
     /**
      * Base columns shared by every model defined on this connection. They are
      * merged into each `define()` call's columns before the schema is validated
@@ -1479,6 +1532,24 @@ declare class AsyncSqlo<const B extends BaseColumns = {}> implements AsyncExecut
      * database's migration history.
      */
     migrationStatus(migrations: MigrationDef[], options?: MigrateOptions): Promise<MigrationStatus[]>;
+    /** Whether this wrapper can still serve operations. */
+    get isOpen(): boolean;
+    /** The SQLite library version running inside the worker. */
+    version(): Promise<string>;
+    /**
+     * Check whether a table exists (optionally `schema.table`). The async
+     * mirror of `Sqlo#tableExists`.
+     */
+    tableExists(name: string): Promise<boolean>;
+    /** Attach another database file (mirror of `Sqlo#attach`). */
+    attach(path: string, name: string): Promise<void>;
+    /** Detach a previously attached database (mirror of `Sqlo#detach`). */
+    detach(name: string): Promise<void>;
+    /** All attached databases with schema name and file path. */
+    databaseList(): Promise<Array<{
+        name: string;
+        file: string;
+    }>>;
     /**
      * Create an online backup of the database to another file — the async
      * mirror of `Sqlo#backup`. Uses SQLite's `VACUUM INTO`, which takes a
@@ -1501,4 +1572,4 @@ declare class AsyncSqlo<const B extends BaseColumns = {}> implements AsyncExecut
 }
 
 export { AsyncModel, AsyncQueryBuilder, AsyncSqlo, Model, MultiSqlo, QueryBuilder, SQLITE, Sqlo, columnDDL, generateMigrationSql, indexDDLs, isBusyError, isConstraintError, isFragment, isIdent, loadMigrations, loadMigrationsSync, loadTableDefSync, quoteIdent, quoteTable, raw, reflectTableSchema, schemaDiff, sql, tableDDL };
-export type { AsyncExecutor, AsyncSqloOptions, AsyncTransaction, BaseColumns, ColumnDef, ColumnValue, Ident, IndexDef, InsertOf, LogEntry, LogEvent, LogLevel, MigrateOptions, MigrationDef, MigrationStatus, MultiSqloOptions, OrderDir, PatchOf, RefAction, RowOf, SchemaDiff, SqlFragment, SqlOptions, SqliteErrorLike, SqliteType, SqloOptions, TableDef, TypeToJs, WhereExpr, WhereOps, WhereValue, WithBaseColumns };
+export type { AsyncExecutor, AsyncSqloOptions, AsyncTransaction, BaseColumns, ColumnDef, ColumnInputValue, ColumnValue, Ident, IndexDef, InsertOf, LogEntry, LogEvent, LogLevel, MigrateOptions, MigrationDef, MigrationStatus, MultiSqloOptions, OrderDir, PatchOf, RefAction, RowOf, SchemaDiff, SqlFragment, SqlOptions, SqliteErrorLike, SqliteType, SqloOptions, TableDef, TypeToJs, WhereExpr, WhereOps, WhereValue, WithBaseColumns };

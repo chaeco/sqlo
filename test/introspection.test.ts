@@ -128,7 +128,9 @@ test('reflectTableSchema keeps expression defaults as raw SQL text', () => {
     stamp TEXT DEFAULT (datetime('now'))
   )`);
   const def = reflectTableSchema(db, 'expr_defaults');
-  assert.equal(def.columns.ts!.default, 'CURRENT_TIMESTAMP');
-  assert.match(String(def.columns.stamp!.default), /datetime\('now'\)/);
+  // Expression defaults are returned as fragments (not strings) so they
+  // round-trip through tableDDL()/schemaDiff() without a false change.
+  assert.equal((def.columns.ts!.default as { text: string }).text, 'CURRENT_TIMESTAMP');
+  assert.match((def.columns.stamp!.default as { text: string }).text, /datetime\('now'\)/);
   db.close();
 });

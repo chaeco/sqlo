@@ -14,5 +14,15 @@ export function toBindable(value: unknown): unknown {
 }
 
 export function toBindables(params: readonly unknown[]): unknown[] {
+  // Hot path: the overwhelming majority of statements have no booleans.
+  // Avoid allocating a new array unless a coercion is actually required.
+  let hasBoolean = false;
+  for (const param of params) {
+    if (typeof param === 'boolean') {
+      hasBoolean = true;
+      break;
+    }
+  }
+  if (!hasBoolean) return params as unknown[];
   return params.map(toBindable);
 }

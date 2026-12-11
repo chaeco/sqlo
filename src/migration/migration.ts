@@ -10,6 +10,7 @@ import { readdir, readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
+import { createHash } from 'node:crypto';
 import type { MigrationDef } from '../schema/types';
 import { quoteIdent } from '../query/sql';
 
@@ -42,13 +43,11 @@ export function migrationTableRef(schema: string): string {
 export function ensureMigrationTableSql(schema: string): string {
   return `CREATE TABLE IF NOT EXISTS ${migrationTableRef(schema)} (
     "name" TEXT PRIMARY KEY NOT NULL,
-    "applied_at" TEXT NOT NULL
+    "applied_at" TEXT NOT NULL,
+    "checksum" TEXT
   )`;
 }
 
-/**
- * SELECT listing applied migration names and timestamps, ordered by name.
- */
 /**
  * SELECT 1 when the version table exists in the given schema. Lets
  * `migrationStatus()` report status without creating the table as a side
@@ -58,15 +57,55 @@ export function migrationTableExistsSql(schema: string): string {
   return `SELECT 1 AS "ok" FROM ${quoteIdent(schema)}.sqlite_master WHERE type = 'table' AND name = '_sqlo_migrations'`;
 }
 
+/** Columns of the version table — used to add `checksum` to legacy tables. */
+export function migrationTableInfoSql(schema: string): string {
+  return `PRAGMA ${quoteIdent(schema)}.table_info("_sqlo_migrations")`;
+}
+
+/** Add the checksum column to a version table created before checksums. */
+export function ensureMigrationChecksumColumnSql(schema: string): string {
+  return `ALTER TABLE ${migrationTableRef(schema)} ADD COLUMN "checksum" TEXT`;
+}
+
 export function getAppliedMigrationsSql(schema: string): string {
   return `SELECT "name", "applied_at" FROM ${migrationTableRef(schema)} ORDER BY "name"`;
+}
+
+/** Applied names with their stored checksums (null for legacy rows). */
+export function getAppliedChecksumsSql(schema: string): string {
+  return `SELECT "name", "checksum" FROM ${migrationTableRef(schema)}`;
+}
+
+/** Backfill a legacy row's checksum once the migration definition is known. */
+export function backfillChecksumSql(schema: string): string {
+  return `UPDATE ${migrationTableRef(schema)} SET "checksum" = ? WHERE "name" = ? AND "checksum" IS NULL`;
 }
 
 /**
  * INSERT recording an applied migration.
  */
 export function insertMigrationRecordSql(schema: string): string {
-  return `INSERT INTO ${migrationTableRef(schema)} ("name", "applied_at") VALUES (?, ?)`;
+  return `INSERT INTO ${migrationTableRef(schema)} ("name", "applied_at", "checksum") VALUES (?, ?, ?)`;
+}
+
+/**
+ * Stable content checksum for a migration. SQL is hashed verbatim; a
+ * callback migration is hashed via its source text (best effort — a closure
+ * can change behaviour without changing source, but the common case is
+ * detected).
+ */
+export function migrationChecksum(migration: MigrationDef): string {
+  const up = typeof migration.up === 'string' ? migration.up : String(migration.up);
+  const down = migration.down === undefined
+    ? ''
+    : typeof migration.down === 'string' ? migration.down : String(migration.down);
+  return createHash('sha256')
+    .update(migration.name)
+    .update('\0')
+    .update(up)
+    .update('\0')
+    .update(down)
+    .digest('hex');
 }
 
 /**

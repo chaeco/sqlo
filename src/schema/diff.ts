@@ -12,6 +12,7 @@
 import { quoteIdent } from '../query/sql';
 import { columnDDL, indexDDLs } from './ddl';
 import type { ColumnDef, IndexDef, TableDef, SqlFragment } from './types';
+import { SQL_FRAGMENT } from './types';
 
 export interface SchemaDiff {
   /** Column names added in `to` but absent in `from`. */
@@ -37,6 +38,55 @@ export interface SchemaDiff {
   warnings: string[];
 }
 
+/**
+ * Remove balanced wrapping parentheses from an expression, so
+ * `(datetime('now'))` and `datetime('now')` compare equal.
+ */
+function stripOuterParens(text: string): string {
+  let s = text.trim();
+  for (;;) {
+    if (!s.startsWith('(') || !s.endsWith(')')) return s;
+    let depth = 0;
+    let outerPairOnly = true;
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      if (ch === '(') depth++;
+      else if (ch === ')') {
+        depth--;
+        if (depth === 0 && i !== s.length - 1) {
+          outerPairOnly = false;
+          break;
+        }
+      }
+    }
+    if (!outerPairOnly || depth !== 0) return s;
+    s = s.slice(1, -1).trim();
+  }
+}
+
+/**
+ * Stable comparison key for a DEFAULT value. Reflected defaults come back
+ * as JS literals or parameterless fragments (expressions), while authored
+ * defaults may be literals, booleans, or `sql\`...\`` fragments. Normalizing
+ * both sides here keeps `schemaDiff(reflected, desired)` quiet when nothing
+ * actually changed — the library's advertised introspection workflow.
+ */
+function normalizeDefault(value: unknown): unknown {
+  if (value === undefined || value === null) return null;
+  if (typeof value === 'boolean') return value ? 1 : 0;
+  if (typeof value === 'object') {
+    const fragment = value as Partial<SqlFragment>;
+    if (fragment[SQL_FRAGMENT] === true) {
+      return { expr: stripOuterParens(fragment.text ?? '') };
+    }
+    // Any other object (Date, Map, ...) cannot be a SQLite literal — keep
+    // its identity so an accidental value still shows up as a change.
+    return { object: String(value) };
+  }
+  if (typeof value === 'string') return { literal: value };
+  return value;
+}
+
 function columnKey(col: ColumnDef<string>): string {
   // Serialize type + constraints so we can detect meaningful changes while
   // ignoring key ordering. Plain-string CHECK/where are compared by text.
@@ -51,10 +101,19 @@ function columnKey(col: ColumnDef<string>): string {
     autoIncrement: col.autoIncrement ?? false,
     notNull: col.notNull ?? false,
     unique: col.unique ?? false,
-    collate: col.collate,
-    default: col.default,
-    check: checkText,
-    references: col.references,
+    collate: col.collate ?? null,
+    default: normalizeDefault(col.default),
+    check: checkText ?? null,
+    // Normalize key order: two callers may describe the same reference
+    // with different object-literal property order.
+    references: col.references
+      ? {
+          table: col.references.table,
+          column: col.references.column,
+          onDelete: col.references.onDelete ?? null,
+          onUpdate: col.references.onUpdate ?? null,
+        }
+      : null,
   });
 }
 
@@ -137,25 +196,40 @@ export function schemaDiff(from: TableDef, to: TableDef): SchemaDiff {
   }
 
   // ---- Indexes ----
+  // Index names are schema-wide. For an attached table (`aux.t`) the DROP
+  // must target the same schema, otherwise it silently targets main.
+  const indexSchemaPrefix = to.name.includes('.')
+    ? `${to.name.slice(0, to.name.indexOf('.'))}.`
+    : '';
+  const dropIndexSql = (name: string) =>
+    `DROP INDEX IF EXISTS ${quoteIdent(indexSchemaPrefix + name)};`;
+  // Index DDL strings do not carry a terminator (Model#sync executes them
+  // one by one). A generated migration is a multi-statement script, so every
+  // statement must end with `;` or `db.exec(statements.join('\n'))` fails
+  // with "near CREATE: syntax error" as soon as two indexes are added.
+  const indexStatements = (indexes: IndexDef[]) =>
+    indexDDLs({ ...to, indexes }).map((statement) =>
+      statement.endsWith(';') ? statement : `${statement};`,
+    );
   const fromIdx = new Map((from.indexes ?? []).map((i) => [i.name, i]));
   const toIdx = new Map((to.indexes ?? []).map((i) => [i.name, i]));
 
   for (const [name, idx] of toIdx) {
     if (!fromIdx.has(name)) {
       result.addedIndexes.push(name);
-      result.statements.push(...indexDDLs({ ...to, indexes: [idx] }));
+      result.statements.push(...indexStatements([idx]));
     } else if (!sameIndexes(fromIdx.get(name)!, idx)) {
       result.removedIndexes.push(name);
       result.addedIndexes.push(name);
-      result.statements.push(`DROP INDEX IF EXISTS ${quoteIdent(name)};`);
-      result.statements.push(...indexDDLs({ ...to, indexes: [idx] }));
+      result.statements.push(dropIndexSql(name));
+      result.statements.push(...indexStatements([idx]));
     }
   }
 
   for (const [name] of fromIdx) {
     if (!toIdx.has(name)) {
       result.removedIndexes.push(name);
-      result.statements.push(`DROP INDEX IF EXISTS ${quoteIdent(name)};`);
+      result.statements.push(dropIndexSql(name));
     }
   }
 
@@ -172,8 +246,10 @@ export function schemaDiff(from: TableDef, to: TableDef): SchemaDiff {
       `Cannot be applied in place — requires a table-rebuild migration.`,
     );
   }
-  const fromChecks = (from.checks ?? []).map((c) => fragmentText(c));
-  const toChecks = (to.checks ?? []).map((c) => fragmentText(c));
+  // CHECK constraints are a set: reordering the array is not a schema
+  // change and must not demand a table rebuild.
+  const fromChecks = (from.checks ?? []).map((c) => fragmentText(c).trim()).sort();
+  const toChecks = (to.checks ?? []).map((c) => fragmentText(c).trim()).sort();
   if (JSON.stringify(fromChecks) !== JSON.stringify(toChecks)) {
     result.warnings.push(
       `Table-level CHECK constraints changed. Cannot be applied in place — requires a table-rebuild migration.`,

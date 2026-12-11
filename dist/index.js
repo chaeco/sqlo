@@ -4,6 +4,7 @@ import { readdir, readFile } from 'node:fs/promises';
 import { resolve, join, dirname } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
+import { createHash } from 'node:crypto';
 import { Worker } from 'node:worker_threads';
 import { AsyncLocalStorage } from 'node:async_hooks';
 
@@ -39,9 +40,21 @@ const VALID_REF_ACTIONS = new Set([
  * parentheses beyond a numeric size.
  */
 const SAFE_COLUMN_TYPE_RE = /^[A-Za-z_][A-Za-z0-9_ ]*(?:\(\s*\d+\s*(?:,\s*\d+\s*)?\))?$/;
+/**
+ * Constraint keywords that must never appear inside a type name. SQLite
+ * accepts arbitrary type names (letters and spaces), so `TEXT NOT NULL`
+ * matches the character-level shape — but emitting it verbatim would inject
+ * a constraint (or a second primary key) into the column definition.
+ */
+const FORBIDDEN_TYPE_KEYWORD_RE = /\b(PRIMARY|KEY|NOT|NULL|DEFAULT|UNIQUE|CHECK|REFERENCES|COLLATE|CONSTRAINT|AUTOINCREMENT|GENERATED|AS|WITHOUT|ROWID|STRICT)\b/i;
+/** Types SQLite accepts in a STRICT table (case-insensitive). */
+const STRICT_COLUMN_TYPES = new Set(['INT', 'INTEGER', 'REAL', 'TEXT', 'BLOB', 'ANY']);
+const PLAIN_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_$]*$/;
 /** Runtime guard: is `type` a safe SQLite type name for DDL emission? */
 function isSafeColumnType(type) {
-    return typeof type === 'string' && SAFE_COLUMN_TYPE_RE.test(type);
+    return (typeof type === 'string' &&
+        SAFE_COLUMN_TYPE_RE.test(type) &&
+        !FORBIDDEN_TYPE_KEYWORD_RE.test(type));
 }
 function schemaHasReferences(schema) {
     return Object.values(schema.columns).some((col) => col.references !== undefined);
@@ -49,6 +62,7 @@ function schemaHasReferences(schema) {
 function validateSchema(schema) {
     const errors = [];
     const warnings = [];
+    let primaryKeyCount = 0;
     if (!schema.name) {
         errors.push('Table name is required.');
     }
@@ -62,6 +76,8 @@ function validateSchema(schema) {
     }
     for (const name of colNames) {
         const col = schema.columns[name];
+        if (col.primaryKey)
+            primaryKeyCount++;
         if (!col.type) {
             errors.push(`Column "${name}" is missing a "type".`);
         }
@@ -79,6 +95,30 @@ function validateSchema(schema) {
         if (col.autoIncrement && (!col.primaryKey || col.type.toUpperCase() !== 'INTEGER')) {
             errors.push(`Column "${name}": autoIncrement requires type INTEGER and primaryKey=true.`);
         }
+        if (schema.withoutRowId && col.autoIncrement) {
+            errors.push(`Column "${name}": AUTOINCREMENT is not allowed in a WITHOUT ROWID table.`);
+        }
+        if (col.default !== undefined && typeof col.default === 'object' && col.default !== null) {
+            const defaultParams = col.default.params;
+            if (Array.isArray(defaultParams) && defaultParams.length > 0) {
+                errors.push(`Column "${name}": DEFAULT clause cannot contain bound parameters. ` +
+                    'Use a plain SQL fragment without params, e.g. sql`(datetime(\'now\'))`.');
+            }
+        }
+        if (schema.strict && typeof col.type === 'string' && isSafeColumnType(col.type)) {
+            if (!STRICT_COLUMN_TYPES.has(col.type.toUpperCase())) {
+                errors.push(`Column "${name}": type "${col.type}" is not allowed in a STRICT table. ` +
+                    'STRICT tables only accept INT, INTEGER, REAL, TEXT, BLOB or ANY.');
+            }
+        }
+        if (col.references) {
+            if (!PLAIN_IDENT_RE.test(col.references.table)) {
+                errors.push(`Column "${name}": invalid references.table "${col.references.table}".`);
+            }
+            if (!PLAIN_IDENT_RE.test(col.references.column)) {
+                errors.push(`Column "${name}": invalid references.column "${col.references.column}".`);
+            }
+        }
         if (col.references) {
             const ref = col.references;
             if (ref.onDelete && !VALID_REF_ACTIONS.has(ref.onDelete)) {
@@ -92,10 +132,25 @@ function validateSchema(schema) {
             errors.push(`Column "${name}": CHECK constraint cannot contain bound parameters.`);
         }
     }
+    // A composite primary key is legal (and required by most WITHOUT ROWID
+    // tables), but AUTOINCREMENT only works on the single INTEGER PRIMARY KEY.
+    if (primaryKeyCount > 1) {
+        const autoIncrementColumns = colNames.filter((n) => schema.columns[n].autoIncrement);
+        if (autoIncrementColumns.length > 0) {
+            errors.push(`Table "${schema.name}": AUTOINCREMENT cannot be combined with a composite primary key ` +
+                `(column "${autoIncrementColumns[0]}").`);
+        }
+    }
+    if (schema.withoutRowId && primaryKeyCount === 0) {
+        errors.push(`Table "${schema.name}": WITHOUT ROWID requires a PRIMARY KEY.`);
+    }
     // Validate indexes
     if (schema.indexes) {
         const idxNames = new Set();
         for (const idx of schema.indexes) {
+            if (!PLAIN_IDENT_RE.test(idx.name)) {
+                errors.push(`Invalid index name: "${idx.name}". Use a plain SQL identifier.`);
+            }
             if (idxNames.has(idx.name)) {
                 errors.push(`Duplicate index name: "${idx.name}".`);
             }
@@ -322,19 +377,7 @@ function escapeDefaultLiteral(value) {
     const s = String(value);
     return `'${s.replace(/'/g, "''")}'`;
 }
-// ---------------------------------------------------------------------------
-// Column DDL
-// ---------------------------------------------------------------------------
-/**
- * Generate the column definition fragment (everything after the column
- * name) for a single column: type, constraints, defaults, CHECK, and
- * foreign key references.
- *
- * @param col The column definition.
- * @returns A fragment like `TEXT NOT NULL DEFAULT 'draft'` or
- *   `INTEGER PRIMARY KEY AUTOINCREMENT`.
- */
-function columnDDL(col) {
+function columnDDL(col, options) {
     const parts = [];
     // The type is emitted verbatim, so reject anything that could carry SQL
     // metacharacters even when a schema bypassed `define()`/`validateSchema`.
@@ -343,10 +386,19 @@ function columnDDL(col) {
             'Types must be a plain SQLite type name (letters, digits, spaces) with an optional numeric size.');
     }
     parts.push(col.type.toUpperCase());
-    if (col.primaryKey)
+    if (col.autoIncrement) {
+        // SQLite only accepts AUTOINCREMENT on the single INTEGER PRIMARY KEY.
+        // Validate here too: this function is public and can be called without
+        // going through define()/validateSchema().
+        if (!col.primaryKey || options?.omitPrimaryKey || col.type.toUpperCase() !== 'INTEGER') {
+            throw new Error('AUTOINCREMENT requires a single-column INTEGER PRIMARY KEY.');
+        }
+    }
+    if (col.primaryKey && !options?.omitPrimaryKey) {
         parts.push('PRIMARY KEY');
-    if (col.autoIncrement)
-        parts.push('AUTOINCREMENT');
+        if (col.autoIncrement)
+            parts.push('AUTOINCREMENT');
+    }
     if (col.notNull)
         parts.push('NOT NULL');
     if (col.unique)
@@ -395,9 +447,32 @@ function columnDDL(col) {
 function tableDDL(schema) {
     const lines = [];
     const colNames = Object.keys(schema.columns);
+    // A composite primary key can only be expressed as a table-level
+    // constraint. Emitting PRIMARY KEY on every column would make SQLite
+    // reject the DDL ("table has more than one primary key") and would make
+    // WITHOUT ROWID tables — whose primary key is usually composite —
+    // impossible to create.
+    const pkColumns = colNames.filter((name) => schema.columns[name].primaryKey);
+    const compositePk = pkColumns.length > 1;
+    if (schema.withoutRowId) {
+        const auto = colNames.find((name) => schema.columns[name].autoIncrement);
+        if (auto !== undefined) {
+            throw new Error(`Column "${auto}": AUTOINCREMENT is not allowed in a WITHOUT ROWID table.`);
+        }
+    }
+    if (compositePk) {
+        const auto = pkColumns.find((name) => schema.columns[name].autoIncrement);
+        if (auto !== undefined) {
+            throw new Error(`Column "${auto}": AUTOINCREMENT cannot be combined with a composite primary key.`);
+        }
+    }
     for (const name of colNames) {
         const col = schema.columns[name];
-        lines.push(`  ${quoteIdent(name)} ${columnDDL(col)}`);
+        const columnOptions = compositePk ? { omitPrimaryKey: true } : undefined;
+        lines.push(`  ${quoteIdent(name)} ${columnDDL(col, columnOptions)}`);
+    }
+    if (compositePk) {
+        lines.push(`  PRIMARY KEY (${pkColumns.map((c) => quoteIdent(c)).join(', ')})`);
     }
     // Table-level CHECK constraints
     if (schema.checks) {
@@ -411,10 +486,15 @@ function tableDDL(schema) {
     }
     const body = lines.join(',\n');
     let sql = `CREATE TABLE IF NOT EXISTS ${quoteIdent(schema.name)} (\n${body}\n)`;
-    if (schema.strict)
-        sql += ' STRICT';
+    // SQLite table options are comma-separated. `STRICT WITHOUT ROWID` is a
+    // syntax error; `WITHOUT ROWID, STRICT` is the documented spelling.
+    const tableOptions = [];
     if (schema.withoutRowId)
-        sql += ' WITHOUT ROWID';
+        tableOptions.push('WITHOUT ROWID');
+    if (schema.strict)
+        tableOptions.push('STRICT');
+    if (tableOptions.length > 0)
+        sql += ` ${tableOptions.join(', ')}`;
     return sql;
 }
 // ---------------------------------------------------------------------------
@@ -447,7 +527,11 @@ function indexDDLs(schema) {
         const unique = idx.unique ? 'UNIQUE ' : '';
         let sql = `CREATE ${unique}INDEX IF NOT EXISTS ${quoteIdent(idx.name)} ON ${quoteIdent(schema.name)} (${colList})`;
         if (idx.where) {
-            sql += ` WHERE ${toFragment(idx.where).text}`;
+            const predicate = toFragment(idx.where);
+            if (predicate.params.length > 0) {
+                throw new Error(`Index "${idx.name}": WHERE clause cannot contain bound parameters.`);
+            }
+            sql += ` WHERE ${predicate.text}`;
         }
         return sql;
     });
@@ -496,7 +580,9 @@ class QueryBuilder {
      * Calling with no arguments resets to `SELECT *`.
      */
     select(...cols) {
-        this.#s.selectCols = cols.map((c) => quoteIdent(c));
+        this.#s.selectCols = cols.map((c) => typeof c === 'string'
+            ? { text: quoteIdent(c), params: [], simple: true }
+            : { text: c.text, params: [...c.params], simple: false });
         return this;
     }
     /** Emit `SELECT DISTINCT` to de-duplicate result rows. */
@@ -548,16 +634,18 @@ class QueryBuilder {
      * Prefer `where(sql\`...\`)` for safety.
      */
     raw(fragment) {
-        if (typeof fragment === 'string') {
-            fragment = { text: fragment, params: [], $$sql: true };
-        }
-        this.#s.whereGroups.push({ type: 'AND', fragments: [fragment] });
+        const frag = typeof fragment === 'string'
+            ? { text: fragment, params: [], $$sql: true }
+            : fragment;
+        this.#s.whereGroups.push({ type: 'AND', fragments: [parenWrap(frag)] });
         return this;
     }
     // ---- GROUP / HAVING / ORDER ----
     /** GROUP BY the given columns (quoted as identifiers). */
     groupBy(...cols) {
-        this.#s.groupBys.push(...cols.map((c) => quoteIdent(c)));
+        this.#s.groupBys.push(...cols.map((c) => typeof c === 'string'
+            ? { text: quoteIdent(c), params: [] }
+            : { text: c.text, params: [...c.params] }));
         return this;
     }
     /** HAVING condition on aggregated groups — same shapes as `where()`. */
@@ -586,11 +674,17 @@ class QueryBuilder {
     }
     /** LIMIT the number of returned rows (bound as a parameter). */
     limit(n) {
+        if (!Number.isInteger(n) || n < -1) {
+            throw new Error(`Invalid limit: ${String(n)}. Expected an integer >= -1.`);
+        }
         this.#s.limitV = n;
         return this;
     }
     /** OFFSET the result window (bound as a parameter; usually paired with `limit()`). */
     offset(n) {
+        if (!Number.isInteger(n) || n < 0) {
+            throw new Error(`Invalid offset: ${String(n)}. Expected an integer >= 0.`);
+        }
         this.#s.offsetV = n;
         return this;
     }
@@ -620,7 +714,11 @@ class QueryBuilder {
         if (this.#s.distinct)
             select += 'DISTINCT ';
         if (this.#s.selectCols && this.#s.selectCols.length > 0) {
-            select += this.#s.selectCols.join(', ');
+            select += this.#s.selectCols.map((c) => c.text).join(', ');
+            // SELECT-list parameters come first in the statement text, so they
+            // must be bound before JOIN / WHERE / ... parameters.
+            for (const c of this.#s.selectCols)
+                params.push(...c.params);
         }
         else {
             select += '*';
@@ -640,7 +738,9 @@ class QueryBuilder {
             parts.push(whereSql);
         // GROUP BY
         if (this.#s.groupBys.length > 0) {
-            parts.push(`GROUP BY ${this.#s.groupBys.join(', ')}`);
+            parts.push(`GROUP BY ${this.#s.groupBys.map((g) => g.text).join(', ')}`);
+            for (const g of this.#s.groupBys)
+                params.push(...g.params);
         }
         // HAVING
         const havingSql = this.#buildWhereClauses(this.#s.havings, params, 'HAVING');
@@ -652,10 +752,15 @@ class QueryBuilder {
             for (const o of this.#s.orderBys)
                 params.push(...o.params);
         }
-        // LIMIT / OFFSET
+        // LIMIT / OFFSET. SQLite rejects a bare OFFSET, so an offset without a
+        // limit compiles to `LIMIT -1 OFFSET ?` (SQLite's documented "no limit"
+        // form).
         if (this.#s.limitV !== null) {
             parts.push('LIMIT ?');
             params.push(this.#s.limitV);
+        }
+        else if (this.#s.offsetV !== null) {
+            parts.push('LIMIT -1');
         }
         if (this.#s.offsetV !== null) {
             parts.push('OFFSET ?');
@@ -679,26 +784,32 @@ class QueryBuilder {
     buildCountSql() {
         const params = [];
         let countSql;
-        if (this.#s.groupBys.length > 0 || this.#s.joins.length > 0) {
+        // Anything that changes which rows the builder returns — a join, a
+        // GROUP BY / HAVING, a LIMIT / OFFSET, or a projection DISTINCT cannot
+        // be reduced to COUNT(*) — is counted by wrapping the compiled query.
+        const needsSubquery = this.#s.groupBys.length > 0 ||
+            this.#s.havings.length > 0 ||
+            this.#s.joins.length > 0 ||
+            this.#s.limitV !== null ||
+            this.#s.offsetV !== null ||
+            (this.#s.distinct &&
+                !(this.#s.selectCols &&
+                    this.#s.selectCols.length === 1 &&
+                    this.#s.selectCols[0].simple));
+        if (needsSubquery) {
             // Wrap in subquery to handle GROUP BY / JOIN row multiplication
             const inner = this.toSql();
             countSql = `SELECT COUNT(*) AS "c" FROM (${inner.sql})`;
             params.push(...inner.params);
         }
         else if (this.#s.distinct) {
-            // Honour DISTINCT: COUNT(DISTINCT col) for a single projected column,
-            // a DISTINCT subquery for multi-column / whole-row DISTINCT.
-            if (this.#s.selectCols && this.#s.selectCols.length === 1) {
-                countSql = `SELECT COUNT(DISTINCT ${this.#s.selectCols[0]}) AS "c" FROM ${quoteTable(this.#s.table)}`;
-                const whereClause = this.#buildWhereClauses(this.#s.whereGroups, params);
-                if (whereClause)
-                    countSql += ` ${whereClause}`;
-            }
-            else {
-                const inner = this.toSql();
-                countSql = `SELECT COUNT(*) AS "c" FROM (${inner.sql})`;
-                params.push(...inner.params);
-            }
+            // needsSubquery is false here, so DISTINCT is over exactly one plain
+            // projected column — the cheap COUNT(DISTINCT col) form.
+            const colText = this.#s.selectCols[0].text;
+            countSql = `SELECT COUNT(DISTINCT ${colText}) AS "c" FROM ${quoteTable(this.#s.table)}`;
+            const whereClause = this.#buildWhereClauses(this.#s.whereGroups, params);
+            if (whereClause)
+                countSql += ` ${whereClause}`;
         }
         else {
             countSql = `SELECT COUNT(*) AS "c" FROM ${quoteTable(this.#s.table)}`;
@@ -765,7 +876,9 @@ class QueryBuilder {
     #clone() {
         const copy = new _a(this.#exec, this.#s.table);
         copy.#s = {
-            selectCols: this.#s.selectCols ? [...this.#s.selectCols] : null,
+            selectCols: this.#s.selectCols
+                ? this.#s.selectCols.map((c) => ({ ...c, params: [...c.params] }))
+                : null,
             distinct: this.#s.distinct,
             table: this.#s.table,
             joins: [...this.#s.joins],
@@ -773,7 +886,7 @@ class QueryBuilder {
                 type: g.type,
                 fragments: [...g.fragments],
             })),
-            groupBys: [...this.#s.groupBys],
+            groupBys: this.#s.groupBys.map((g) => ({ ...g, params: [...g.params] })),
             havings: this.#s.havings.map((g) => ({
                 type: g.type,
                 fragments: [...g.fragments],
@@ -798,12 +911,18 @@ class QueryBuilder {
             return f.text;
         })
             .join(' AND '));
-        // Build group joining: consecutive groups with the same operator join naturally;
-        // when the operator changes, parenthesize the accumulated result only if it is
-        // already compound (multiple conditions), to avoid noisy single-condition parens.
+        // Build the group join left-to-right (the order the caller chained the
+        // conditions). When the operator changes, the accumulated result needs
+        // parentheses only if it is already compound — a single simple condition
+        // does not ("a AND b OR c" is not the same as "(a AND b) OR c", but
+        // "a AND b" where a/b are single conditions is fine).
+        //
+        // Compound-ness is tracked structurally, never by scanning SQL text: a
+        // fragment may legitimately contain the words AND/OR inside a string
+        // literal or subquery.
         let result = groupSqls[0];
         let lastOp = nonEmpty[0].type;
-        let compound = result.includes(' AND ') || result.includes(' OR ');
+        let compound = nonEmpty[0].fragments.length > 1;
         for (let i = 1; i < nonEmpty.length; i++) {
             const op = nonEmpty[i].type;
             const cur = groupSqls[i];
@@ -821,8 +940,11 @@ class QueryBuilder {
         return `${keyword} ${result}`;
     }
     #objectToFragments(cond) {
+        // A caller-supplied fragment may mix AND/OR at any precedence. Wrapping
+        // it keeps its internal semantics when it is combined with other
+        // conditions ("a OR b" AND c must not become "a OR b AND c").
         if (isFragment(cond))
-            return [cond];
+            return [parenWrap(cond)];
         const fragments = [];
         const entries = Object.entries(cond);
         for (const [key, val] of entries) {
@@ -937,6 +1059,76 @@ _a = QueryBuilder;
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+/**
+ * Parenthesize a caller-supplied fragment so its internal AND/OR precedence
+ * cannot leak when the builder combines it with other conditions. The
+ * fragment brand is preserved so nested `sql` template interpolation still
+ * recognizes it as SQL (not a bound value).
+ */
+function parenWrap(fragment) {
+    // A fragment with a single predicate (`age > 18`) needs no parentheses —
+    // keeping it bare preserves readable SQL. Only a top-level AND/OR can
+    // change meaning when the fragment is combined with other conditions.
+    if (!hasTopLevelBooleanOperator(fragment.text))
+        return fragment;
+    return {
+        [SQL_FRAGMENT]: true,
+        text: `(${fragment.text})`,
+        params: fragment.params,
+    };
+}
+/**
+ * Does `text` contain a top-level (unparenthesized, unquoted) AND or OR?
+ * Used to decide whether a caller-supplied boolean fragment must be
+ * parenthesized before it is AND/OR-joined with other conditions.
+ */
+function hasTopLevelBooleanOperator(text) {
+    let depth = 0;
+    for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        if (ch === "'" || ch === '"' || ch === '`') {
+            const quote = ch;
+            i++;
+            while (i < text.length) {
+                if (text[i] === quote) {
+                    if (text[i + 1] === quote) {
+                        i++;
+                    }
+                    else {
+                        break;
+                    }
+                }
+                i++;
+            }
+            continue;
+        }
+        if (ch === '[') {
+            const close = text.indexOf(']', i + 1);
+            i = close === -1 ? text.length : close;
+            continue;
+        }
+        if (ch === '(') {
+            depth++;
+            continue;
+        }
+        if (ch === ')') {
+            if (depth > 0)
+                depth--;
+            continue;
+        }
+        if (depth !== 0)
+            continue;
+        if ((ch === 'A' || ch === 'a' || ch === 'O' || ch === 'o')) {
+            const match = /^(AND|OR)\b/i.exec(text.slice(i));
+            if (match) {
+                const before = i === 0 ? '' : text[i - 1];
+                if (before === '' || !/[A-Za-z0-9_$]/.test(before))
+                    return true;
+            }
+        }
+    }
+    return false;
+}
 function extractValues(arr) {
     return arr;
 }
@@ -981,10 +1173,12 @@ function requireArray(op, val) {
  * Validate that every key in `data` is a declared column of the table.
  * Unknown keys are a programming error — surface them eagerly.
  */
-function validateKeys(schema, table, data) {
+function validateKeys(schema, table, data, knownColumns) {
     if (typeof data !== 'object' || data === null)
         return;
-    const colSet = new Set(Object.keys(schema.columns));
+    // Models precompute this set once; the standalone helper (kept for API
+    // compatibility and the async layer) falls back to building it here.
+    const colSet = knownColumns ?? new Set(Object.keys(schema.columns));
     for (const key of Object.keys(data)) {
         if (!colSet.has(key)) {
             throw new Error(`Unknown column "${key}" on table "${table}". ` +
@@ -1057,6 +1251,8 @@ function resolveAfterInsertSql(schema, table, data, lastInsertRowid) {
 class Model {
     #schema;
     #exec;
+    #columnNames;
+    #pkCols;
     table;
     /**
      * @param exec Executor that runs prepared statements (usually a Sqlo).
@@ -1066,6 +1262,10 @@ class Model {
         this.#exec = exec;
         this.#schema = schema;
         this.table = schema.name;
+        // Validation runs on every insert/update; deriving these once keeps a
+        // 10k-row insertMany from allocating 10k Sets.
+        this.#columnNames = new Set(Object.keys(schema.columns));
+        this.#pkCols = pkColumns(schema);
     }
     // ---- Schema sync ----
     /**
@@ -1083,7 +1283,7 @@ class Model {
      * Insert a row and return the full row.
      */
     insert(data) {
-        validateKeys(this.#schema, this.table, data);
+        validateKeys(this.#schema, this.table, data, this.#columnNames);
         const { sql, values } = buildInsertSql(this.#schema, this.table, data);
         const result = this.#exec.prepare(sql).run(...values);
         // `run().lastInsertRowid` is correct even for INSERT ... DEFAULT VALUES.
@@ -1149,9 +1349,15 @@ class Model {
      * Returns undefined if no rowid-based key column is found — use findOne() instead.
      */
     findById(id) {
-        const pkCols = pkColumns(this.#schema);
+        const pkCols = this.#pkCols;
         if (pkCols.length === 0) {
             throw new Error(`Table "${this.table}" has no primary key column defined. Use findOne() instead.`);
+        }
+        if (pkCols.length > 1) {
+            // Matching only the first key column would return an arbitrary row of
+            // the composite key — a lookup that silently reads the wrong record.
+            throw new Error(`Table "${this.table}" has a composite primary key (${pkCols.join(', ')}). ` +
+                'Use findOne({ ... }) with all key columns instead.');
         }
         const where = {};
         where[pkCols[0]] = id;
@@ -1186,7 +1392,7 @@ class Model {
      * The `where` argument is required — use `db.exec(...)` or model query builder for bulk updates.
      */
     update(patch, where) {
-        validateKeys(this.#schema, this.table, patch);
+        validateKeys(this.#schema, this.table, patch, this.#columnNames);
         // Explicit `undefined` means "not patched" (matching the PatchOf type) —
         // never bind it, node:sqlite would reject it with an opaque TypeError.
         const patchEntries = Object.entries(patch).filter(([, v]) => v !== undefined);
@@ -1201,7 +1407,7 @@ class Model {
         if (!clause) {
             throw new Error('update() requires a WHERE condition. Use db.exec() for bulk updates.');
         }
-        const updateSql = `UPDATE ${quoteIdent(this.table)} SET ${setClause}${clause}`;
+        const updateSql = `UPDATE ${quoteIdent(this.table)} SET ${setClause} ${clause}`;
         const stmt = this.#exec.prepare(updateSql);
         const result = stmt.run(...patchValues, ...params);
         return Number(result.changes);
@@ -1218,7 +1424,7 @@ class Model {
         if (!clause) {
             throw new Error('delete() requires a WHERE condition. Use db.exec() for bulk deletes.');
         }
-        const stmt = this.#exec.prepare(`DELETE FROM ${quoteIdent(this.table)}${clause}`);
+        const stmt = this.#exec.prepare(`DELETE FROM ${quoteIdent(this.table)} ${clause}`);
         const result = stmt.run(...params);
         return Number(result.changes);
     }
@@ -1249,7 +1455,9 @@ class Model {
      * Uses a LIMIT 1 query — faster than count() on large tables.
      */
     exists(where) {
-        return this.findOne(where) !== undefined;
+        // SELECT 1 ... LIMIT 1 — never materialize the row (or a BLOB column)
+        // just to answer a boolean question.
+        return this.query().select(raw('1')).where(where).first() !== undefined;
     }
     // ---- Query builder ----
     /**
@@ -1292,12 +1500,10 @@ function migrationTableRef(schema) {
 function ensureMigrationTableSql(schema) {
     return `CREATE TABLE IF NOT EXISTS ${migrationTableRef(schema)} (
     "name" TEXT PRIMARY KEY NOT NULL,
-    "applied_at" TEXT NOT NULL
+    "applied_at" TEXT NOT NULL,
+    "checksum" TEXT
   )`;
 }
-/**
- * SELECT listing applied migration names and timestamps, ordered by name.
- */
 /**
  * SELECT 1 when the version table exists in the given schema. Lets
  * `migrationStatus()` report status without creating the table as a side
@@ -1306,14 +1512,49 @@ function ensureMigrationTableSql(schema) {
 function migrationTableExistsSql(schema) {
     return `SELECT 1 AS "ok" FROM ${quoteIdent(schema)}.sqlite_master WHERE type = 'table' AND name = '_sqlo_migrations'`;
 }
+/** Columns of the version table — used to add `checksum` to legacy tables. */
+function migrationTableInfoSql(schema) {
+    return `PRAGMA ${quoteIdent(schema)}.table_info("_sqlo_migrations")`;
+}
+/** Add the checksum column to a version table created before checksums. */
+function ensureMigrationChecksumColumnSql(schema) {
+    return `ALTER TABLE ${migrationTableRef(schema)} ADD COLUMN "checksum" TEXT`;
+}
 function getAppliedMigrationsSql(schema) {
     return `SELECT "name", "applied_at" FROM ${migrationTableRef(schema)} ORDER BY "name"`;
+}
+/** Applied names with their stored checksums (null for legacy rows). */
+function getAppliedChecksumsSql(schema) {
+    return `SELECT "name", "checksum" FROM ${migrationTableRef(schema)}`;
+}
+/** Backfill a legacy row's checksum once the migration definition is known. */
+function backfillChecksumSql(schema) {
+    return `UPDATE ${migrationTableRef(schema)} SET "checksum" = ? WHERE "name" = ? AND "checksum" IS NULL`;
 }
 /**
  * INSERT recording an applied migration.
  */
 function insertMigrationRecordSql(schema) {
-    return `INSERT INTO ${migrationTableRef(schema)} ("name", "applied_at") VALUES (?, ?)`;
+    return `INSERT INTO ${migrationTableRef(schema)} ("name", "applied_at", "checksum") VALUES (?, ?, ?)`;
+}
+/**
+ * Stable content checksum for a migration. SQL is hashed verbatim; a
+ * callback migration is hashed via its source text (best effort — a closure
+ * can change behaviour without changing source, but the common case is
+ * detected).
+ */
+function migrationChecksum(migration) {
+    const up = typeof migration.up === 'string' ? migration.up : String(migration.up);
+    const down = migration.down === undefined
+        ? ''
+        : typeof migration.down === 'string' ? migration.down : String(migration.down);
+    return createHash('sha256')
+        .update(migration.name)
+        .update('\0')
+        .update(up)
+        .update('\0')
+        .update(down)
+        .digest('hex');
 }
 /**
  * The subset of `migrations` not yet present in `applied`, preserving order.
@@ -1513,16 +1754,34 @@ function toBindable(value) {
     return value;
 }
 function toBindables(params) {
+    // Hot path: the overwhelming majority of statements have no booleans.
+    // Avoid allocating a new array unless a coercion is actually required.
+    let hasBoolean = false;
+    for (const param of params) {
+        if (typeof param === 'boolean') {
+            hasBoolean = true;
+            break;
+        }
+    }
+    if (!hasBoolean)
+        return params;
     return params.map(toBindable);
 }
 
 /**
  * Sqlo — the core class wrapping a `node:sqlite` DatabaseSync instance.
  */
-/** Runtime whitelist for `journalMode` — it is interpolated into a PRAGMA. */
+/**
+ * Runtime whitelist for `journalMode` — it is interpolated into a PRAGMA.
+ * Exported so the async layer validates exactly the same set.
+ */
 const JOURNAL_MODES = new Set([
     'DELETE', 'TRUNCATE', 'PERSIST', 'MEMORY', 'WAL', 'OFF',
 ]);
+/** Narrow an unknown value to a supported journal mode. */
+function isSqliteJournalMode(value) {
+    return typeof value === 'string' && JOURNAL_MODES.has(value);
+}
 // ---------------------------------------------------------------------------
 // Sqlo class
 // ---------------------------------------------------------------------------
@@ -1546,6 +1805,13 @@ class Sqlo {
      */
     #models = [];
     #closed = false;
+    /** LRU cache of prepared statements, most-recently used last. */
+    #statements = new Map();
+    #maxStatements;
+    /** True when `journalMode` was passed explicitly (including `DELETE`). */
+    #journalModeExplicit;
+    /** Index names already declared on this connection: name → schema/table. */
+    #indexOwners = new Map();
     /** Re-entry guard: prevents an `onLog` callback from triggering new log events. */
     #logging = false;
     /**
@@ -1559,10 +1825,20 @@ class Sqlo {
     constructor(options = {}) {
         const opts = typeof options === 'string' ? { path: options } : { ...options };
         const path = opts.path ?? ':memory:';
-        if (opts.journalMode !== undefined && !JOURNAL_MODES.has(opts.journalMode)) {
+        if (opts.journalMode !== undefined && !isSqliteJournalMode(opts.journalMode)) {
             throw new Error(`Invalid journalMode: "${String(opts.journalMode)}". ` +
                 `Expected one of: ${[...JOURNAL_MODES].join(', ')}.`);
         }
+        const busyTimeout = opts.busyTimeout ?? 5000;
+        if (!Number.isInteger(busyTimeout) || busyTimeout < 0) {
+            throw new Error(`Invalid busyTimeout: ${String(opts.busyTimeout)}. Expected an integer >= 0.`);
+        }
+        const statementCache = opts.statementCache ?? 128;
+        if (!Number.isInteger(statementCache) || statementCache < 0) {
+            throw new Error(`Invalid statementCache: ${String(opts.statementCache)}. Expected an integer >= 0.`);
+        }
+        this.#maxStatements = statementCache;
+        this.#journalModeExplicit = opts.journalMode !== undefined;
         this.#options = {
             path,
             open: opts.open ?? true,
@@ -1574,8 +1850,9 @@ class Sqlo {
             // SQLite's own default is 0, which makes any concurrent writer fail
             // with SQLITE_BUSY instantly. Callers who want the raw fail-fast
             // behaviour can pass `busyTimeout: 0` explicitly.
-            busyTimeout: opts.busyTimeout ?? 5000,
+            busyTimeout,
             journalMode: opts.journalMode ?? 'DELETE',
+            statementCache,
             logLevel: opts.logLevel ?? 'warn',
             ...(opts.onLog !== undefined ? { onLog: opts.onLog } : {}),
         };
@@ -1591,7 +1868,10 @@ class Sqlo {
             if (this.#options.busyTimeout > 0) {
                 this.#db.exec(`PRAGMA busy_timeout = ${this.#options.busyTimeout}`);
             }
-            if (opts.journalMode !== undefined && opts.journalMode !== 'DELETE') {
+            // An explicit journal mode — including DELETE — is always applied:
+            // the mode is persisted in the file, so a no-op here would leave a
+            // WAL database in WAL when the caller asked for DELETE.
+            if (this.#journalModeExplicit) {
                 this.#db.exec(`PRAGMA journal_mode = ${this.#options.journalMode}`);
             }
             this.#log('connection', `open database ${path === ':memory:' ? '(in-memory)' : path}`, {
@@ -1621,7 +1901,7 @@ class Sqlo {
      */
     get version() {
         this.#ensureOpen();
-        const row = this.#db.prepare('SELECT sqlite_version() AS v').get();
+        const row = this.#prepareCached('SELECT sqlite_version() AS v').get();
         return row.v;
     }
     /**
@@ -1639,7 +1919,7 @@ class Sqlo {
      */
     databaseList() {
         this.#ensureOpen();
-        const rows = this.#db.prepare('PRAGMA database_list').all();
+        const rows = this.#prepareCached('PRAGMA database_list').all();
         return rows.map((r) => ({ name: r.name, file: r.file }));
     }
     /**
@@ -1665,7 +1945,7 @@ class Sqlo {
         const sql = schema
             ? `SELECT 1 FROM ${quoteIdent(schema)}.sqlite_master WHERE type = 'table' AND tbl_name = ?`
             : 'SELECT 1 FROM sqlite_master WHERE type = \'table\' AND tbl_name = ?';
-        const row = this.#db.prepare(sql).get(table);
+        const row = this.#prepareCached(sql).get(table);
         return row !== undefined;
     }
     /**
@@ -1680,8 +1960,11 @@ class Sqlo {
      */
     backup(target) {
         this.#ensureOpen();
+        if (this.#txDepth > 0) {
+            throw new Error('backup() cannot run inside a transaction — SQLite cannot VACUUM inside a transaction.');
+        }
         const started = performance.now();
-        this.#db.prepare('VACUUM INTO ?').run(target);
+        this.#prepareCached('VACUUM INTO ?').run(target);
         this.#log('connection', `backup to ${target}`, { detail: `took ${(performance.now() - started).toFixed(1)}ms` });
     }
     // ---- Low-level helpers ----
@@ -1700,7 +1983,7 @@ class Sqlo {
     all(sql, ...params) {
         this.#ensureOpen();
         const started = performance.now();
-        const stmt = this.#db.prepare(sql);
+        const stmt = this.#prepareCached(sql);
         const rows = plainRows(stmt.all(...toBindables(params)));
         this.#log('query', `all: ${sql}`, { sql, params, durationMs: performance.now() - started });
         return rows;
@@ -1711,7 +1994,7 @@ class Sqlo {
     get(sql, ...params) {
         this.#ensureOpen();
         const started = performance.now();
-        const stmt = this.#db.prepare(sql);
+        const stmt = this.#prepareCached(sql);
         const row = plainRow(stmt.get(...toBindables(params)));
         this.#log('query', `get: ${sql}`, { sql, params, durationMs: performance.now() - started });
         return row;
@@ -1722,7 +2005,7 @@ class Sqlo {
     run(sql, ...params) {
         this.#ensureOpen();
         const started = performance.now();
-        const stmt = this.#db.prepare(sql);
+        const stmt = this.#prepareCached(sql);
         const result = stmt.run(...toBindables(params));
         this.#log('query', `run: ${sql}`, { sql, params, durationMs: performance.now() - started });
         return result;
@@ -1732,7 +2015,7 @@ class Sqlo {
      */
     prepare(sql) {
         this.#ensureOpen();
-        const stmt = this.#db.prepare(sql);
+        const stmt = this.#prepareCached(sql);
         const self = this;
         return {
             all(...params) {
@@ -1885,6 +2168,10 @@ class Sqlo {
                 }
                 else {
                     this.#db.exec(`ROLLBACK TO SAVEPOINT "sqlo_sp_${entryDepth}"`);
+                    // ROLLBACK TO keeps the savepoint on the stack; RELEASE pops it.
+                    // Without this, a transaction that retries nested work would
+                    // accumulate savepoints for the life of the outer transaction.
+                    this.#db.exec(`RELEASE SAVEPOINT "sqlo_sp_${entryDepth}"`);
                     this.#log('transaction', `ROLLBACK TO SAVEPOINT (depth ${entryDepth})`, { level: 'warn' });
                 }
             }
@@ -1920,6 +2207,7 @@ class Sqlo {
                 }
                 else {
                     this.#db.exec(`ROLLBACK TO SAVEPOINT "sqlo_sp_${entryDepth}"`);
+                    this.#db.exec(`RELEASE SAVEPOINT "sqlo_sp_${entryDepth}"`);
                     this.#log('transaction', `ROLLBACK TO SAVEPOINT (depth ${entryDepth}) after failed RELEASE`, { level: 'warn' });
                 }
             }
@@ -1957,7 +2245,7 @@ class Sqlo {
         const ident = quoteIdent(name);
         // The schema name cannot be a bound parameter — it's an identifier, so
         // it is validated and quoted; the file path is always bound.
-        this.#db.prepare(`ATTACH DATABASE ? AS ${ident}`).run(path);
+        this.#prepareCached(`ATTACH DATABASE ? AS ${ident}`).run(path);
         this.#log('connection', `ATTACH database "${name}" from ${path}`);
     }
     /**
@@ -2006,6 +2294,24 @@ class Sqlo {
                 'foreign key enforcement disabled (enableForeignKeyConstraints: false). ' +
                 'ON DELETE / ON UPDATE actions will NOT fire. Enable the option to enforce them.', { code: 'SQLO_FOREIGN_KEYS_DISABLED' });
         }
+        // SQLite index names live in a schema-wide namespace. Two tables that
+        // declare the same index name would compile to `CREATE INDEX IF NOT
+        // EXISTS` and the second index would silently never be created — a
+        // missing index is invisible until the query plan degrades in production.
+        if (merged.indexes) {
+            const dot = merged.name.indexOf('.');
+            const schemaNamespace = dot > 0 ? merged.name.slice(0, dot) : 'main';
+            for (const index of merged.indexes) {
+                const key = `${schemaNamespace}.${index.name}`;
+                const owner = this.#indexOwners.get(key);
+                if (owner !== undefined && owner !== merged.name) {
+                    throw new Error(`Index name "${index.name}" is already used by table "${owner}" in schema ` +
+                        `"${schemaNamespace}". SQLite index names are per-schema — reusing one ` +
+                        'would silently skip creating the second index.');
+                }
+                this.#indexOwners.set(key, merged.name);
+            }
+        }
         const model = new Model(this, merged);
         this.#models.push(model);
         this.#log('schema', `define model for "${merged.name}"`, {
@@ -2046,8 +2352,37 @@ class Sqlo {
     migrate(migrations, options) {
         this.#ensureOpen();
         const schema = options?.schema ?? 'main';
+        // Duplicate names would make the second migration silently skip (the
+        // version table already records the first one as applied).
+        const seen = new Set();
+        for (const m of migrations) {
+            if (typeof m.name !== 'string' || m.name.length === 0) {
+                throw new Error('Every migration must have a non-empty name.');
+            }
+            if (seen.has(m.name)) {
+                throw new Error(`Duplicate migration name: "${m.name}".`);
+            }
+            seen.add(m.name);
+        }
         this.#ensureMigrationTable(schema);
+        this.#ensureMigrationChecksumColumn(schema);
         const applied = this.#getAppliedMigrations(schema);
+        const storedChecksums = this.#getAppliedChecksums(schema);
+        // Drift detection: reject an edited migration before running anything.
+        // Rows written before checksums existed are backfilled once (best effort).
+        for (const m of migrations) {
+            if (!applied.has(m.name))
+                continue;
+            const current = migrationChecksum(m);
+            const stored = storedChecksums.get(m.name);
+            if (stored === null || stored === undefined) {
+                this.#backfillChecksum(m.name, current, schema);
+            }
+            else if (stored !== current) {
+                throw new Error(`Migration "${m.name}" changed after it was applied (checksum mismatch). ` +
+                    'Applied migrations must stay immutable.');
+            }
+        }
         const pending = computePending(migrations, applied);
         const freshlyApplied = [];
         for (const m of pending) {
@@ -2112,11 +2447,28 @@ class Sqlo {
      * Close the database connection.
      */
     close() {
+        if (this.#txDepth > 0) {
+            // Letting the driver abort the transaction here would leave the
+            // caller's `transaction()` block believing it can still COMMIT — and
+            // a reopen would make that COMMIT fail with an opaque SQLite error.
+            throw new Error('Cannot close the database inside a transaction — commit or roll back first.');
+        }
         if (!this.#closed) {
+            // Cached statements are finalized by the driver on close; drop the
+            // references so a later open() never hands out a dead statement.
+            this.#statements.clear();
             this.#db.close();
             this.#closed = true;
             this.#log('connection', 'close database');
         }
+    }
+    /**
+     * Drop every cached prepared statement. Useful after bulk DDL performed
+     * through `raw()` when you want to release statement memory immediately.
+     * Statements are re-prepared lazily on next use.
+     */
+    clearStatementCache() {
+        this.#statements.clear();
     }
     /**
      * Open the database connection.
@@ -2129,12 +2481,17 @@ class Sqlo {
     open() {
         if (!this.#db.isOpen) {
             this.#db.open();
+            // Statements from the previous connection generation are dead.
+            this.#statements.clear();
             // Re-apply connection PRAGMAs — the constructor skips them when opened
             // with `open: false` (node:sqlite rejects exec on a closed connection).
             if (this.#options.busyTimeout > 0) {
                 this.#db.exec(`PRAGMA busy_timeout = ${this.#options.busyTimeout}`);
             }
-            if (this.#options.journalMode !== 'DELETE') {
+            // Only an explicit journalMode is re-applied; the mode is persisted
+            // in the file, so re-running the PRAGMA would surprise a caller who
+            // deliberately changed it out-of-band. An explicit DELETE does apply.
+            if (this.#journalModeExplicit) {
                 this.#db.exec(`PRAGMA journal_mode = ${this.#options.journalMode}`);
             }
             this.#log('connection', `open database ${this.#options.path === ':memory:' ? '(in-memory)' : this.#options.path}`);
@@ -2153,20 +2510,71 @@ class Sqlo {
             throw new Error('Database connection is not open.');
         }
     }
+    /**
+     * Return a prepared statement from the per-connection LRU cache, compiling
+     * it on first use. Compilation is a substantial part of a small query's
+     * cost; reusing the statement is the single largest ORM-level speedup.
+     * SQLite transparently re-prepares a cached statement if the schema
+     * changes, so DDL through `exec()`/`raw()` stays safe.
+     */
+    #prepareCached(sql) {
+        const cached = this.#statements.get(sql);
+        if (cached !== undefined) {
+            // LRU touch: delete + set moves the entry to the newest position.
+            this.#statements.delete(sql);
+            this.#statements.set(sql, cached);
+            return cached;
+        }
+        const statement = this.#db.prepare(sql);
+        if (this.#maxStatements > 0) {
+            while (this.#statements.size >= this.#maxStatements) {
+                // `maxStatements > 0`, so the map is non-empty here.
+                this.#statements.delete(this.#statements.keys().next().value);
+            }
+            this.#statements.set(sql, statement);
+        }
+        return statement;
+    }
     #ensureMigrationTable(schema) {
         this.#db.exec(ensureMigrationTableSql(schema));
     }
+    #ensureMigrationChecksumColumn(schema) {
+        const columns = this.#prepareCached(migrationTableInfoSql(schema)).all();
+        if (columns.some((column) => column.name === 'checksum'))
+            return;
+        // Version tables created by older versions lack the column; add it
+        // once. Nullable, so existing rows stay valid until backfilled.
+        // A concurrent migrator may add it between the check and the ALTER —
+        // the duplicate-column error is benign in that race.
+        try {
+            this.#db.exec(ensureMigrationChecksumColumnSql(schema));
+        }
+        catch (err) {
+            if (!/duplicate column name/i.test(err.message))
+                throw err;
+        }
+    }
     #migrationTableExists(schema) {
-        const row = this.#db.prepare(migrationTableExistsSql(schema)).get();
+        const row = this.#prepareCached(migrationTableExistsSql(schema)).get();
         return row !== undefined;
     }
     #getAppliedMigrations(schema) {
-        const rows = this.#db.prepare(getAppliedMigrationsSql(schema)).all();
+        const rows = this.#prepareCached(getAppliedMigrationsSql(schema)).all();
         const map = new Map();
         for (const row of rows) {
             map.set(row.name, row.applied_at);
         }
         return map;
+    }
+    #getAppliedChecksums(schema) {
+        const rows = this.#prepareCached(getAppliedChecksumsSql(schema)).all();
+        const map = new Map();
+        for (const row of rows)
+            map.set(row.name, row.checksum);
+        return map;
+    }
+    #backfillChecksum(name, checksum, schema) {
+        this.#prepareCached(backfillChecksumSql(schema)).run(checksum, name);
     }
     #applyMigration(m, schema) {
         const ts = new Date().toISOString();
@@ -2185,7 +2593,7 @@ class Sqlo {
                     'The synchronous Sqlo.migrate() cannot await it — use a synchronous up() or AsyncSqlo.migrate().');
             }
         }
-        this.#db.prepare(insertMigrationRecordSql(schema)).run(m.name, ts);
+        this.#prepareCached(insertMigrationRecordSql(schema)).run(m.name, ts, migrationChecksum(m));
     }
 }
 // ---------------------------------------------------------------------------
@@ -2238,6 +2646,8 @@ class MultiSqlo {
     #maxOpen;
     /** Map iteration order is LRU order: oldest first, most-recent last. */
     #instances = new Map();
+    /** File name → owning userId. Two users must never share one file. */
+    #fileOwners = new Map();
     /**
      * @param opts Directory to store per-user databases, baseline migrations,
      *   connection options, and an optional file-name strategy.
@@ -2285,6 +2695,11 @@ class MultiSqlo {
             fileName === '.') {
             throw new Error(`fileName() for "${userId}" must be a plain file name, got "${String(fileName)}".`);
         }
+        const owner = this.#fileOwners.get(fileName);
+        if (owner !== undefined && owner !== userId) {
+            throw new Error(`fileName() maps both "${owner}" and "${userId}" to "${fileName}" — ` +
+                'each tenant must have its own database file.');
+        }
         const path = join(this.#dir, fileName);
         // Bound the number of open file descriptors / per-connection memory in
         // multi-tenant deployments with many distinct users. Evict the oldest
@@ -2295,15 +2710,24 @@ class MultiSqlo {
             if (oldest === undefined)
                 break;
             const evicted = this.#instances.get(oldest);
-            this.#instances.delete(oldest);
+            // Close before dropping the cache entry: a failed close (e.g. an open
+            // transaction) must leave the pool consistent, not leak a connection.
             evicted?.close();
+            this.#instances.delete(oldest);
+            const evictedFile = this.#fileName(oldest);
+            if (this.#fileOwners.get(evictedFile) === oldest) {
+                this.#fileOwners.delete(evictedFile);
+            }
         }
-        const db = new Sqlo({ path, ...(this.#options ?? {}) });
+        // Force the per-user path and an open connection: spreading `options`
+        // after `path` would let a caller-supplied `options.path` override it
+        // and make every tenant share one database; `open: false` would make
+        // the baseline migration fail on a closed connection.
+        const db = new Sqlo({ ...(this.#options ?? {}), open: true, path });
         // Migrations are applied unconditionally and idempotently: the version
         // table records what is already applied, so this is a no-op for migrated
         // databases — and it heals a database file that a previous crash left
-        // behind before its baseline migrations finished (the old "file is new"
-        // check skipped migration in exactly that case).
+        // behind before its baseline migrations finished.
         if (this.#migrations.length > 0) {
             try {
                 db.migrate(this.#migrations);
@@ -2316,6 +2740,7 @@ class MultiSqlo {
             }
         }
         this.#instances.set(userId, db);
+        this.#fileOwners.set(fileName, userId);
         return db;
     }
     /**
@@ -2332,16 +2757,40 @@ class MultiSqlo {
         if (db) {
             db.close();
             this.#instances.delete(userId);
+            const fileName = this.#fileName(userId);
+            if (this.#fileOwners.get(fileName) === userId) {
+                this.#fileOwners.delete(fileName);
+            }
         }
     }
     /**
-     * Close every open user database and clear the cache.
+     * Close every open user database.
+     *
+     * Every instance is attempted. An instance that cannot close (e.g. it
+     * still has an open transaction) stays in the cache so the caller can
+     * retry after fixing the cause — a failed close must not leak a
+     * connection outside the pool.
      */
     closeAll() {
-        for (const db of this.#instances.values()) {
-            db.close();
+        let firstError;
+        const failed = new Map();
+        for (const [userId, db] of this.#instances) {
+            try {
+                db.close();
+            }
+            catch (err) {
+                failed.set(userId, db);
+                firstError ??= err;
+            }
         }
         this.#instances.clear();
+        this.#fileOwners.clear();
+        for (const [userId, db] of failed) {
+            this.#instances.set(userId, db);
+            this.#fileOwners.set(this.#fileName(userId), userId);
+        }
+        if (firstError !== undefined)
+            throw firstError;
     }
     /**
      * Number of currently open (cached) user instances.
@@ -2361,6 +2810,59 @@ class MultiSqlo {
  * warnings (changes SQLite cannot apply in place — those require a
  * table-rebuild migration written by hand).
  */
+/**
+ * Remove balanced wrapping parentheses from an expression, so
+ * `(datetime('now'))` and `datetime('now')` compare equal.
+ */
+function stripOuterParens(text) {
+    let s = text.trim();
+    for (;;) {
+        if (!s.startsWith('(') || !s.endsWith(')'))
+            return s;
+        let depth = 0;
+        let outerPairOnly = true;
+        for (let i = 0; i < s.length; i++) {
+            const ch = s[i];
+            if (ch === '(')
+                depth++;
+            else if (ch === ')') {
+                depth--;
+                if (depth === 0 && i !== s.length - 1) {
+                    outerPairOnly = false;
+                    break;
+                }
+            }
+        }
+        if (!outerPairOnly || depth !== 0)
+            return s;
+        s = s.slice(1, -1).trim();
+    }
+}
+/**
+ * Stable comparison key for a DEFAULT value. Reflected defaults come back
+ * as JS literals or parameterless fragments (expressions), while authored
+ * defaults may be literals, booleans, or `sql\`...\`` fragments. Normalizing
+ * both sides here keeps `schemaDiff(reflected, desired)` quiet when nothing
+ * actually changed — the library's advertised introspection workflow.
+ */
+function normalizeDefault(value) {
+    if (value === undefined || value === null)
+        return null;
+    if (typeof value === 'boolean')
+        return value ? 1 : 0;
+    if (typeof value === 'object') {
+        const fragment = value;
+        if (fragment[SQL_FRAGMENT] === true) {
+            return { expr: stripOuterParens(fragment.text ?? '') };
+        }
+        // Any other object (Date, Map, ...) cannot be a SQLite literal — keep
+        // its identity so an accidental value still shows up as a change.
+        return { object: String(value) };
+    }
+    if (typeof value === 'string')
+        return { literal: value };
+    return value;
+}
 function columnKey(col) {
     // Serialize type + constraints so we can detect meaningful changes while
     // ignoring key ordering. Plain-string CHECK/where are compared by text.
@@ -2375,10 +2877,19 @@ function columnKey(col) {
         autoIncrement: col.autoIncrement ?? false,
         notNull: col.notNull ?? false,
         unique: col.unique ?? false,
-        collate: col.collate,
-        default: col.default,
-        check: checkText,
-        references: col.references,
+        collate: col.collate ?? null,
+        default: normalizeDefault(col.default),
+        check: checkText ?? null,
+        // Normalize key order: two callers may describe the same reference
+        // with different object-literal property order.
+        references: col.references
+            ? {
+                table: col.references.table,
+                column: col.references.column,
+                onDelete: col.references.onDelete ?? null,
+                onUpdate: col.references.onUpdate ?? null,
+            }
+            : null,
     });
 }
 function fragmentText(x) {
@@ -2452,24 +2963,35 @@ function schemaDiff(from, to) {
         }
     }
     // ---- Indexes ----
+    // Index names are schema-wide. For an attached table (`aux.t`) the DROP
+    // must target the same schema, otherwise it silently targets main.
+    const indexSchemaPrefix = to.name.includes('.')
+        ? `${to.name.slice(0, to.name.indexOf('.'))}.`
+        : '';
+    const dropIndexSql = (name) => `DROP INDEX IF EXISTS ${quoteIdent(indexSchemaPrefix + name)};`;
+    // Index DDL strings do not carry a terminator (Model#sync executes them
+    // one by one). A generated migration is a multi-statement script, so every
+    // statement must end with `;` or `db.exec(statements.join('\n'))` fails
+    // with "near CREATE: syntax error" as soon as two indexes are added.
+    const indexStatements = (indexes) => indexDDLs({ ...to, indexes }).map((statement) => statement.endsWith(';') ? statement : `${statement};`);
     const fromIdx = new Map((from.indexes ?? []).map((i) => [i.name, i]));
     const toIdx = new Map((to.indexes ?? []).map((i) => [i.name, i]));
     for (const [name, idx] of toIdx) {
         if (!fromIdx.has(name)) {
             result.addedIndexes.push(name);
-            result.statements.push(...indexDDLs({ ...to, indexes: [idx] }));
+            result.statements.push(...indexStatements([idx]));
         }
         else if (!sameIndexes(fromIdx.get(name), idx)) {
             result.removedIndexes.push(name);
             result.addedIndexes.push(name);
-            result.statements.push(`DROP INDEX IF EXISTS ${quoteIdent(name)};`);
-            result.statements.push(...indexDDLs({ ...to, indexes: [idx] }));
+            result.statements.push(dropIndexSql(name));
+            result.statements.push(...indexStatements([idx]));
         }
     }
     for (const [name] of fromIdx) {
         if (!toIdx.has(name)) {
             result.removedIndexes.push(name);
-            result.statements.push(`DROP INDEX IF EXISTS ${quoteIdent(name)};`);
+            result.statements.push(dropIndexSql(name));
         }
     }
     // ---- Table-level options (strict / withoutRowId / table checks) ----
@@ -2481,8 +3003,10 @@ function schemaDiff(from, to) {
         result.warnings.push(`Table option "withoutRowId" changed (${from.withoutRowId ?? false} → ${to.withoutRowId ?? false}). ` +
             `Cannot be applied in place — requires a table-rebuild migration.`);
     }
-    const fromChecks = (from.checks ?? []).map((c) => fragmentText(c));
-    const toChecks = (to.checks ?? []).map((c) => fragmentText(c));
+    // CHECK constraints are a set: reordering the array is not a schema
+    // change and must not demand a table rebuild.
+    const fromChecks = (from.checks ?? []).map((c) => fragmentText(c).trim()).sort();
+    const toChecks = (to.checks ?? []).map((c) => fragmentText(c).trim()).sort();
     if (JSON.stringify(fromChecks) !== JSON.stringify(toChecks)) {
         result.warnings.push(`Table-level CHECK constraints changed. Cannot be applied in place — requires a table-rebuild migration.`);
     }
@@ -2564,9 +3088,10 @@ function reflectRaw(exec, table) {
     const tableIdent = quoteIdent(name);
     // sqlite_master lives in each attached schema.
     const master = `${schemaIdent}.sqlite_master`;
-    // Does the table exist?
-    const existing = exec.prepare(`SELECT name FROM ${master} WHERE type = ? AND name = ?`).get('table', name);
-    if (!existing) {
+    // One lookup serves existence, AUTOINCREMENT detection, and table options:
+    // the CREATE TABLE SQL is the only reliable source for all three.
+    const sqlRow = exec.prepare(`SELECT sql FROM ${master} WHERE type = ? AND name = ?`).get('table', name);
+    if (!sqlRow) {
         throw new Error(`Table "${table}" does not exist.`);
     }
     // ---- Columns ----
@@ -2583,11 +3108,35 @@ function reflectRaw(exec, table) {
         if (col.dflt_value !== null)
             def.default = parseDefaultLiteral(col.dflt_value);
         columns[col.name] = def;
+        columns[col.name] = def;
     }
-    // AUTOINCREMENT is not reported by PRAGMA table_info. When the column
-    // is INTEGER PRIMARY KEY AND the table appears in sqlite_sequence, the
-    // table was created with AUTOINCREMENT.
-    const hasAutoincrement = isAutoincrementTable(exec, schema, name);
+    // Foreign keys are not in table_info, but foreign_key_list exposes them
+    // (target table/column + ON DELETE / ON UPDATE actions). NO ACTION is the
+    // default and is omitted so it compares equal to an absent option.
+    const fkRows = exec
+        .prepare(`PRAGMA ${schemaIdent}.foreign_key_list(${tableIdent})`)
+        .all();
+    for (const fk of fkRows) {
+        const column = columns[fk.from];
+        // ColumnDef carries a single reference; SQLite permits several on one
+        // column, which no single TableDef can represent. Keep the first.
+        if (column === undefined || column.references !== undefined || fk.to === null)
+            continue;
+        const onDelete = refAction(fk.on_delete);
+        const onUpdate = refAction(fk.on_update);
+        column.references = {
+            table: fk.table,
+            column: fk.to,
+            ...(onDelete !== undefined ? { onDelete } : {}),
+            ...(onUpdate !== undefined ? { onUpdate } : {}),
+        };
+    }
+    // AUTOINCREMENT is not reported by PRAGMA table_info. Keyword detection
+    // runs on a copy with string literals and quoted identifiers stripped, so
+    // DEFAULT 'AUTOINCREMENT' or a column named "AUTOINCREMENT" cannot produce
+    // a false positive.
+    const strippedSql = sqlRow.sql ? stripQuoted(sqlRow.sql) : '';
+    const hasAutoincrement = /\bAUTOINCREMENT\b/i.test(strippedSql);
     // ---- Indexes (exclude implicit indexes SQLite manages internally) ----
     const idxRows = exec.prepare(`PRAGMA ${schemaIdent}.index_list(${tableIdent})`).all();
     const indexes = [];
@@ -2635,17 +3184,10 @@ function reflectRaw(exec, table) {
         }
     }
     // ---- Table options from the CREATE TABLE SQL ----
-    // Keyword detection runs on a copy with string literals and quoted
-    // identifiers stripped, so text like CHECK (x <> 'STRICT') or a column
-    // named "STRICT" cannot produce a false positive.
-    let strict = false;
-    let withoutRowId = false;
-    const sqlRow = exec.prepare(`SELECT sql FROM ${master} WHERE type = ? AND name = ?`).get('table', name);
-    if (sqlRow?.sql) {
-        const stripped = stripQuoted(sqlRow.sql);
-        strict = /\bSTRICT\b/i.test(stripped);
-        withoutRowId = /\bWITHOUT\s+ROWID\b/i.test(stripped);
-    }
+    // Detection uses the same quote-stripped SQL as AUTOINCREMENT: text like
+    // CHECK (x <> 'STRICT') cannot produce a false positive.
+    const strict = /\bSTRICT\b/i.test(strippedSql);
+    const withoutRowId = /\bWITHOUT\s+ROWID\b/i.test(strippedSql);
     return {
         name: table,
         columns,
@@ -2654,33 +3196,41 @@ function reflectRaw(exec, table) {
         ...(withoutRowId ? { withoutRowId } : {}),
     };
 }
-/**
- * Detect whether a table was created with AUTOINCREMENT. SQLite keeps a
- * `sqlite_sequence` table only for AUTOINCREMENT tables that have had rows
- * inserted; a table with no rows yet won't appear there. We instead check
- * the CREATE TABLE SQL for the AUTOINCREMENT keyword, which is reliable.
- */
-function isAutoincrementTable(exec, schema, table) {
-    const row = exec.prepare(`SELECT sql FROM ${quoteIdent(schema)}.sqlite_master WHERE type = ? AND name = ?`).get('table', table);
-    // Strip string literals / quoted identifiers first: a DEFAULT 'AUTOINCREMENT'
-    // or a column named "AUTOINCREMENT" must not count as the keyword.
-    return /\bAUTOINCREMENT\b/i.test(row?.sql ? stripQuoted(row.sql) : '');
+/** NO ACTION is SQLite's default and is not part of a TableDef. */
+function refAction(value) {
+    return value === '' || value.toUpperCase() === 'NO ACTION' ? undefined : value;
 }
 /**
- * Replace single-quoted string literals and double-quoted identifiers with
- * empty placeholders, so keyword scans only see real SQL keywords.
+ * Replace quoted string literals and identifiers with empty placeholders, so
+ * keyword scans only see real SQL keywords.
  */
 function stripQuoted(sql) {
-    return sql.replace(/'(?:[^']|'')*'/g, "''").replace(/"(?:[^"]|"")*"/g, '""');
+    // Quoted text first, then comments: a comment such as `/* STRICT */` or
+    // `-- AUTOINCREMENT` must not drive table-option detection.
+    return sql
+        .replace(/'(?:[^']|'')*'/g, "''")
+        .replace(/"(?:[^"]|"")*"/g, '""')
+        .replace(/`(?:[^`]|``)*`/g, '``')
+        .replace(/\[(?:[^\]]|\]\])*\]/g, '[]')
+        .replace(/\/\*[\s\S]*?\*\//g, ' ')
+        .replace(/--[^\n]*/g, ' ');
 }
 /**
  * Best-effort conversion of a SQLite default-value literal into a JS value.
  * SQLite reports defaults as strings (e.g. "0", "'draft'", "CURRENT_TIMESTAMP").
- * Numeric literals become numbers, quoted strings become strings, everything
- * else (expressions, keywords) is kept as-is.
+ * Numeric literals become numbers, quoted strings become strings, NULL becomes
+ * null, and anything else is returned as a parameterless SqlFragment so the
+ * reflected schema round-trips through `tableDDL()` / `schemaDiff()` exactly
+ * like the original `sql\`...\`` default.
  */
-function parseDefaultLiteral(raw) {
-    const s = raw.trim();
+function parseDefaultLiteral(text) {
+    const s = text.trim();
+    if (/^null$/i.test(s))
+        return null;
+    if (/^true$/i.test(s))
+        return 1;
+    if (/^false$/i.test(s))
+        return 0;
     // Number (incl. scientific notation and bare-fraction forms like .5)
     if (/^[+-]?(\d+(\.\d+)?|\.\d+)([eE][+-]?\d+)?$/.test(s)) {
         return Number(s);
@@ -2690,7 +3240,7 @@ function parseDefaultLiteral(raw) {
         return s.slice(1, -1).replace(/''/g, "'");
     }
     // Everything else (expressions, CURRENT_TIMESTAMP, function calls...)
-    return s;
+    return raw(s);
 }
 
 /**
@@ -2794,7 +3344,7 @@ class AsyncQueryBuilder {
         this.#qb = new QueryBuilder(UNREACHABLE_EXECUTOR, table);
     }
     // ---- SELECT ----
-    /** Restrict the SELECT to the given columns (quoted as identifiers). */
+    /** Restrict the SELECT to columns (quoted) or SQL fragments (aliases, aggregates). */
     select(...cols) {
         this.#qb.select(...cols);
         return this;
@@ -2842,7 +3392,7 @@ class AsyncQueryBuilder {
         return this;
     }
     // ---- GROUP / HAVING / ORDER ----
-    /** GROUP BY the given columns (quoted as identifiers). */
+    /** GROUP BY columns (quoted) or SQL fragments (expressions). */
     groupBy(...cols) {
         this.#qb.groupBy(...cols);
         return this;
@@ -2929,6 +3479,8 @@ class AsyncQueryBuilder {
 class AsyncModel {
     #schema;
     #exec;
+    #columnNames;
+    #pkCols;
     table;
     /**
      * @param exec AsyncExecutor that executes prepared statements (an AsyncSqlo).
@@ -2938,6 +3490,8 @@ class AsyncModel {
         this.#exec = exec;
         this.#schema = schema;
         this.table = schema.name;
+        this.#columnNames = new Set(Object.keys(schema.columns));
+        this.#pkCols = pkColumns(schema);
     }
     // ---- Schema sync ----
     /**
@@ -2955,7 +3509,7 @@ class AsyncModel {
      * Insert a row and return the full row.
      */
     async insert(data) {
-        validateKeys(this.#schema, this.table, data);
+        validateKeys(this.#schema, this.table, data, this.#columnNames);
         const { sql, values } = buildInsertSql(this.#schema, this.table, data);
         const result = await this.#exec.run(sql, ...values);
         // `run().lastInsertRowid` is correct even for INSERT ... DEFAULT VALUES,
@@ -3021,9 +3575,13 @@ class AsyncModel {
      * Accepts number / bigint for INTEGER keys and string for TEXT/UUID keys.
      */
     async findById(id) {
-        const pkCols = pkColumns(this.#schema);
+        const pkCols = this.#pkCols;
         if (pkCols.length === 0) {
             throw new Error(`Table "${this.table}" has no primary key column defined. Use findOne() instead.`);
+        }
+        if (pkCols.length > 1) {
+            throw new Error(`Table "${this.table}" has a composite primary key (${pkCols.join(', ')}). ` +
+                'Use findOne({ ... }) with all key columns instead.');
         }
         const where = {};
         where[pkCols[0]] = id;
@@ -3052,7 +3610,7 @@ class AsyncModel {
      * The `where` argument is required.
      */
     async update(patch, where) {
-        validateKeys(this.#schema, this.table, patch);
+        validateKeys(this.#schema, this.table, patch, this.#columnNames);
         // Explicit `undefined` means "not patched" (matching the PatchOf type) —
         // never bind it, node:sqlite would reject it with an opaque TypeError.
         const patchEntries = Object.entries(patch).filter(([, v]) => v !== undefined);
@@ -3067,7 +3625,7 @@ class AsyncModel {
         if (!clause) {
             throw new Error('update() requires a WHERE condition. Use db.exec() for bulk updates.');
         }
-        const result = await this.#exec.run(`UPDATE ${quoteIdent(this.table)} SET ${setClause}${clause}`, ...patchValues, ...params);
+        const result = await this.#exec.run(`UPDATE ${quoteIdent(this.table)} SET ${setClause} ${clause}`, ...patchValues, ...params);
         return Number(result.changes);
     }
     // ---- DELETE ----
@@ -3103,7 +3661,7 @@ class AsyncModel {
     }
     /** Check if at least one row matches the condition (LIMIT 1 query). */
     async exists(where) {
-        return (await this.findOne(where)) !== undefined;
+        return (await this.query().select(raw('1')).where(where).first()) !== undefined;
     }
     // ---- Query builder ----
     /** Get a fluent AsyncQueryBuilder for this table. */
@@ -3169,11 +3727,17 @@ class AsyncSqlo {
      */
     #txDepth = 0;
     /**
-     * Async context of the currently running transaction callback. Operations
-     * awaited from that context join the transaction; operations from any other
-     * context (another concurrent request on the same connection) are queued.
+     * Async context of the currently running transaction callback. The stored
+     * value is the transaction's unique id (not a boolean): a continuation
+     * leaked past the callback must never be mistaken for the *next*
+     * transaction on the same connection.
      */
     #txContext = new AsyncLocalStorage();
+    /** Id of the transaction that currently owns the connection, if any. */
+    #activeTxId = null;
+    #txSeq = 0;
+    /** True once close() has been requested (or the worker died). */
+    #closed = false;
     /**
      * Worker liveness. Once the worker has errored or exited, every future
      * `#send` fails fast instead of posting a message that would never be
@@ -3192,6 +3756,8 @@ class AsyncSqlo {
     #tail = Promise.resolve();
     #fkEnabled;
     #baseColumns;
+    #onLog;
+    #logLevel;
     /**
      * @param path Database file path (or `':memory:'`) opened inside the worker.
      * @param options Options forwarded to the worker's `DatabaseSync`
@@ -3207,12 +3773,26 @@ class AsyncSqlo {
         // Align the foreign-key default with the sync Sqlo (#60): enforcement is
         // ON by default. Pass the resolved flag to the worker's DatabaseSync and
         // remember it here for the define() warning.
+        if (options?.journalMode !== undefined && !isSqliteJournalMode(options.journalMode)) {
+            throw new Error(`Invalid journalMode: "${String(options.journalMode)}". ` +
+                'Expected one of: DELETE, TRUNCATE, PERSIST, MEMORY, WAL, OFF.');
+        }
+        const busyTimeout = options?.busyTimeout ?? 5000;
+        if (!Number.isInteger(busyTimeout) || busyTimeout < 0) {
+            throw new Error(`Invalid busyTimeout: ${String(options?.busyTimeout)}. Expected an integer >= 0.`);
+        }
+        const statementCache = options?.statementCache ?? 128;
+        if (!Number.isInteger(statementCache) || statementCache < 0) {
+            throw new Error(`Invalid statementCache: ${String(options?.statementCache)}. Expected an integer >= 0.`);
+        }
         const fkEnabled = options?.enableForeignKeyConstraints !== false;
         this.#fkEnabled = fkEnabled;
         this.#baseColumns = options?.baseColumns ?? {};
-        // baseColumns are a main-thread concern — strip them so they never reach
-        // the worker's DatabaseSync options.
-        const { baseColumns: _baseColumns, ...forwarded } = options ?? {};
+        this.#onLog = options?.onLog;
+        this.#logLevel = options?.logLevel ?? 'warn';
+        // baseColumns and the log callback are main-thread concerns — strip them
+        // (a function cannot be structured-cloned to the worker).
+        const { baseColumns: _baseColumns, onLog: _onLog, logLevel: _logLevel, ...forwarded } = options ?? {};
         // busyTimeout defaults to 5000ms for parity with the sync Sqlo; an
         // explicit value (including 0) wins. Resolve the default BEFORE the spread
         // so an explicit `busyTimeout: undefined` can't punch through and leave
@@ -3220,33 +3800,41 @@ class AsyncSqlo {
         // would apply 5000ms.
         const workerOptions = {
             ...forwarded,
-            busyTimeout: options?.busyTimeout ?? 5000,
+            busyTimeout,
+            statementCache,
             enableForeignKeyConstraints: fkEnabled,
+            logging: this.#onLog !== undefined,
+            logLevel: this.#logLevel,
         };
         const workerPath = resolve(__dirname$1, 'async-worker.js');
         this.#worker = new Worker(workerPath, {
             workerData: { path, options: workerOptions },
         });
         this.#worker.on('message', (msg) => {
-            const pending = this.#pending.get(msg.id);
+            if ('type' in msg && msg.type === 'log') {
+                this.#emitLog(msg.entry);
+                return;
+            }
+            const response = msg;
+            const pending = this.#pending.get(response.id);
             if (!pending)
                 return;
-            this.#pending.delete(msg.id);
-            if (msg.ok) {
-                pending.resolve(msg.data);
+            this.#pending.delete(response.id);
+            if (response.ok) {
+                pending.resolve(response.data);
             }
             else {
                 // Rebuild the SQLite error carrying errcode/errstr so the main thread
                 // can classify it with isBusyError / isConstraintError — postMessage
                 // would otherwise strip the extended result codes.
-                const err = new Error(msg.error?.message ?? 'Unknown worker error');
-                err.name = msg.error?.name ?? 'Error';
-                if (msg.error?.stack)
-                    err.stack = msg.error.stack;
-                if (typeof msg.error?.errcode === 'number')
-                    err.errcode = msg.error.errcode;
-                if (typeof msg.error?.errstr === 'string')
-                    err.errstr = msg.error.errstr;
+                const err = new Error(response.error?.message ?? 'Unknown worker error');
+                err.name = response.error?.name ?? 'Error';
+                if (response.error?.stack)
+                    err.stack = response.error.stack;
+                if (typeof response.error?.errcode === 'number')
+                    err.errcode = response.error.errcode;
+                if (typeof response.error?.errstr === 'string')
+                    err.errstr = response.error.errstr;
                 pending.reject(err);
             }
         });
@@ -3277,6 +3865,33 @@ class AsyncSqlo {
             this.#deadError = err;
         }
     }
+    /** A user handler must never break the connection. */
+    #emitLog(entry) {
+        const onLog = this.#onLog;
+        if (onLog === undefined)
+            return;
+        try {
+            onLog(entry);
+        }
+        catch {
+            // deliberate: logging is observational
+        }
+    }
+    /** Main-thread events (define / migrate) — worker events arrive via RPC. */
+    #logLocal(event, message, fields) {
+        if (this.#onLog === undefined)
+            return;
+        const level = fields?.level ?? 'info';
+        if (!shouldLog(level, this.#logLevel))
+            return;
+        this.#emitLog({
+            level,
+            event,
+            message,
+            timestamp: Date.now(),
+            ...(fields?.detail !== undefined ? { detail: fields.detail } : {}),
+        });
+    }
     // ---- Dispatch lane ----
     #enqueue(task) {
         const run = this.#tail.then(task);
@@ -3297,15 +3912,19 @@ class AsyncSqlo {
      * awaits it.
      */
     #dispatch(op, sql, params = []) {
-        // Only operations issued from within the transaction callback's async
-        // context join the open transaction. Anything else — e.g. another
-        // concurrent request sharing this connection — is queued on the FIFO lane,
-        // so it can never be silently rolled back or committed with someone
-        // else's work. See #transactionOnce for where the context is established.
-        if (this.#txDepth > 0 && this.#txContext.getStore() === true) {
+        // Only operations issued from within the *current* transaction callback's
+        // async context join the open transaction. Anything else — e.g. another
+        // concurrent request sharing this connection — is queued on the FIFO
+        // lane, so it can never be silently rolled back or committed with
+        // someone else's work. See #transactionOnce for where the id is stored.
+        if (this.#inTransactionContext()) {
             return this.#send(op, sql, params);
         }
         return this.#enqueue(() => this.#send(op, sql, params));
+    }
+    /** Is the caller running inside the transaction that owns the connection? */
+    #inTransactionContext() {
+        return this.#activeTxId !== null && this.#txContext.getStore() === this.#activeTxId;
     }
     #send(op, sql, params = []) {
         if (this.#dead) {
@@ -3314,7 +3933,15 @@ class AsyncSqlo {
         return new Promise((resolve, reject) => {
             const id = this.#nextId++;
             this.#pending.set(id, { resolve: resolve, reject });
-            this.#worker.postMessage({ id, op, sql, params });
+            try {
+                this.#worker.postMessage({ id, op, sql, params });
+            }
+            catch (err) {
+                // Unclonable parameters (e.g. a function) throw synchronously; without
+                // this cleanup the pending entry would leak forever.
+                this.#pending.delete(id);
+                reject(err);
+            }
         });
     }
     /**
@@ -3382,6 +4009,9 @@ class AsyncSqlo {
         }
         const model = new AsyncModel(this, merged);
         this.#models.push(model);
+        this.#logLocal('schema', `define model for "${merged.name}"`, {
+            detail: `${Object.keys(merged.columns).length} columns, ${merged.indexes?.length ?? 0} indexes`,
+        });
         return model;
     }
     /**
@@ -3430,19 +4060,21 @@ class AsyncSqlo {
      * to an outer one and is never retried.
      */
     async transaction(fn, options) {
-        let attempt = 0;
+        // A call from *inside* this transaction's async context is a genuine
+        // nested transaction: run it directly (the worker turns it into a
+        // SAVEPOINT). Enqueueing would deadlock — the lane is held by the outer
+        // transaction, which is awaiting this very call.
+        if (this.#inTransactionContext()) {
+            return this.#transactionOnce(fn);
+        }
+        // Any other flow — including a concurrent request that happens to share
+        // this connection while a transaction is open — must wait for the lane.
+        // Previously it joined the open transaction as a savepoint, so its writes
+        // were committed or rolled back with somebody else's work.
         const maxRetries = options?.retry ?? 0;
+        let attempt = 0;
         for (;;) {
             try {
-                // Nested call (a db.transaction inside an active transaction, e.g. via
-                // migrate()): run it directly — the worker turns it into a SAVEPOINT.
-                // Enqueueing it would deadlock: the lane is blocked by the outer
-                // transaction, which is awaiting this very call.
-                if (this.#txDepth > 0) {
-                    return await this.#transactionOnce(fn);
-                }
-                // Enqueue the whole transaction as one indivisible block so it can
-                // never be interleaved with concurrent operations or transactions.
                 return await this.#enqueue(() => this.#transactionOnce(fn));
             }
             catch (err) {
@@ -3457,15 +4089,20 @@ class AsyncSqlo {
         }
     }
     async #transactionOnce(fn, immediate = false) {
+        const isTop = this.#txDepth === 0;
         await this.#send(immediate ? 'txBeginImmediate' : 'txBegin', '');
+        if (isTop) {
+            this.#activeTxId = ++this.#txSeq;
+        }
         this.#txDepth++;
         const tx = this.#makeTransaction();
         let commitStarted = false;
+        const txId = this.#activeTxId;
         try {
             // `AsyncLocalStorage` scopes every awaited continuation of the callback
-            // to this transaction, so db-bound operations issued here join it while
-            // unrelated concurrent flows are queued (see #dispatch).
-            const result = await this.#txContext.run(true, () => fn(tx));
+            // to this transaction *id*, so db-bound operations issued here join it
+            // while unrelated concurrent flows are queued (see #dispatch).
+            const result = await this.#txContext.run(txId, () => fn(tx));
             commitStarted = true;
             await this.#send('txCommit', '');
             return result;
@@ -3485,6 +4122,9 @@ class AsyncSqlo {
         }
         finally {
             this.#txDepth--;
+            if (isTop) {
+                this.#activeTxId = null;
+            }
         }
     }
     /**
@@ -3521,11 +4161,60 @@ class AsyncSqlo {
      */
     async migrate(migrations, options) {
         const schema = options?.schema ?? 'main';
-        await this.exec(ensureMigrationTableSql(schema));
-        const rows = await this.all(getAppliedMigrationsSql(schema));
+        // A duplicate name would be recorded once and silently skip afterwards.
+        const seen = new Set();
+        for (const m of migrations) {
+            if (typeof m.name !== 'string' || m.name.length === 0) {
+                throw new Error('Every migration must have a non-empty name.');
+            }
+            if (seen.has(m.name)) {
+                throw new Error(`Duplicate migration name: "${m.name}".`);
+            }
+            seen.add(m.name);
+        }
+        // Migration spans several statements and opens its own transaction, so it
+        // must own the connection for its whole duration. Without the lane it
+        // would send txBegin into whatever transaction another flow currently
+        // holds, turning the migration into a savepoint of somebody else's work.
+        const run = () => this.#migrate(migrations, schema);
+        const applied = this.#inTransactionContext() ? await run() : await this.#enqueue(run);
+        this.#logLocal('migrate', applied.length > 0 ? `applied ${applied.length} migration(s)` : 'no pending migrations', { detail: `schema "${schema}"` });
+        return applied;
+    }
+    async #migrate(migrations, schema) {
+        await this.#send('exec', ensureMigrationTableSql(schema));
+        const tableColumns = await this.#send('all', migrationTableInfoSql(schema));
+        if (!tableColumns.some((column) => column.name === 'checksum')) {
+            try {
+                await this.#send('exec', ensureMigrationChecksumColumnSql(schema));
+            }
+            catch (err) {
+                // A concurrent migrator may have added it in the meantime.
+                if (!/duplicate column name/i.test(err.message))
+                    throw err;
+            }
+        }
+        const rows = await this.#send('all', getAppliedMigrationsSql(schema));
         const applied = new Map();
         for (const row of rows)
             applied.set(row.name, row.applied_at);
+        const checksumRows = await this.#send('all', getAppliedChecksumsSql(schema));
+        const storedChecksums = new Map();
+        for (const row of checksumRows)
+            storedChecksums.set(row.name, row.checksum);
+        for (const m of migrations) {
+            if (!applied.has(m.name))
+                continue;
+            const current = migrationChecksum(m);
+            const stored = storedChecksums.get(m.name);
+            if (stored === null || stored === undefined) {
+                await this.#send('run', backfillChecksumSql(schema), [current, m.name]);
+            }
+            else if (stored !== current) {
+                throw new Error(`Migration "${m.name}" changed after it was applied (checksum mismatch). ` +
+                    'Applied migrations must stay immutable.');
+            }
+        }
         const pending = computePending(migrations, applied);
         const freshlyApplied = [];
         for (const m of pending) {
@@ -3534,8 +4223,8 @@ class AsyncSqlo {
                 // BEGIN IMMEDIATE serializes concurrent migrators on the write lock;
                 // re-checking inside the transaction closes the race window.
                 await this.#transactionOnce(async (tx) => {
-                    const rows = await tx.all(getAppliedMigrationsSql(schema));
-                    if (rows.some((r) => r.name === m.name)) {
+                    const inside = await tx.all(getAppliedMigrationsSql(schema));
+                    if (inside.some((r) => r.name === m.name)) {
                         alreadyApplied = true;
                         return;
                     }
@@ -3543,7 +4232,8 @@ class AsyncSqlo {
                 }, true);
             }
             catch (err) {
-                throw new Error(`Migration "${m.name}" failed. DB has been rolled back.`, { cause: err });
+                const scope = this.#txDepth === 0 ? 'DB has been rolled back' : 'rolled back to savepoint';
+                throw new Error(`Migration "${m.name}" failed. ${scope}.`, { cause: err });
             }
             if (!alreadyApplied)
                 freshlyApplied.push(m);
@@ -3558,7 +4248,7 @@ class AsyncSqlo {
         else {
             await m.up({ exec: async (sql) => { await tx.exec(sql); } });
         }
-        await tx.run(insertMigrationRecordSql(schema), m.name, ts);
+        await tx.run(insertMigrationRecordSql(schema), m.name, ts, migrationChecksum(m));
     }
     /**
      * List all migrations with their applied status — the async mirror of
@@ -3580,6 +4270,52 @@ class AsyncSqlo {
             appliedAt: applied.get(m.name) ?? null,
         }));
     }
+    // ---- Connection introspection ----
+    /** Whether this wrapper can still serve operations. */
+    get isOpen() {
+        return !this.#closed && !this.#dead;
+    }
+    /** The SQLite library version running inside the worker. */
+    async version() {
+        const row = await this.get('SELECT sqlite_version() AS v');
+        return row.v;
+    }
+    /**
+     * Check whether a table exists (optionally `schema.table`). The async
+     * mirror of `Sqlo#tableExists`.
+     */
+    async tableExists(name) {
+        let schema;
+        let table = name;
+        const dot = name.indexOf('.');
+        if (dot > 0) {
+            schema = name.slice(0, dot);
+            table = name.slice(dot + 1);
+            if (table.includes('.')) {
+                throw new Error(`Invalid table name "${name}": expected "table" or "schema.table".`);
+            }
+        }
+        const sql = schema
+            ? `SELECT 1 FROM ${quoteIdent(schema)}.sqlite_master WHERE type = 'table' AND tbl_name = ?`
+            : 'SELECT 1 FROM sqlite_master WHERE type = \'table\' AND tbl_name = ?';
+        return (await this.get(sql, table)) !== undefined;
+    }
+    /** Attach another database file (mirror of `Sqlo#attach`). */
+    async attach(path, name) {
+        if (name.includes('.')) {
+            throw new Error(`Invalid database name: "${name}". ATTACH requires a plain name without dots.`);
+        }
+        const ident = quoteIdent(name);
+        await this.run(`ATTACH DATABASE ? AS ${ident}`, path);
+    }
+    /** Detach a previously attached database (mirror of `Sqlo#detach`). */
+    async detach(name) {
+        await this.exec(`DETACH DATABASE ${quoteIdent(name)}`);
+    }
+    /** All attached databases with schema name and file path. */
+    databaseList() {
+        return this.all('PRAGMA database_list');
+    }
     // ---- Backup ----
     /**
      * Create an online backup of the database to another file — the async
@@ -3589,6 +4325,9 @@ class AsyncSqlo {
      * @param target File path of the backup to create.
      */
     backup(target) {
+        if (this.#inTransactionContext()) {
+            throw new Error('backup() cannot run inside a transaction callback — SQLite cannot VACUUM inside a transaction.');
+        }
         return this.#enqueue(() => this.#send('backup', target));
     }
     // ---- Close ----
@@ -3597,6 +4336,12 @@ class AsyncSqlo {
      * operations (including any running transaction) to finish first.
      */
     close() {
+        if (this.#inTransactionContext()) {
+            throw new Error('close() cannot run inside a transaction callback — finish the transaction first.');
+        }
+        if (this.#closed)
+            return Promise.resolve();
+        this.#closed = true;
         return this.#enqueue(() => this.#send('close', ''));
     }
     /**

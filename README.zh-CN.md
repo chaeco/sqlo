@@ -10,8 +10,8 @@
 - **类型优先。** 一个普通对象 schema 驱动 TypeScript 推导实体（entity）、插入
   （insert）、补丁（patch）和查询返回类型——不需要装饰器，不需要类。
 - **仅支持 SQLite。** 没有跨数据库抽象层，不会模拟 SQLite 不具备的能力。
-- **设计上保持最小。** Schema、模型、流式查询构造器、类型映射和 SQL 文件迁移。
-  没有缓存、没有连接池、没有钩子。
+- **设计上保持最小。** Schema、模型、流式查询构造器、类型映射、SQL 文件迁移，
+  以及一个小小的、可关闭的预编译语句缓存。没有连接池，没有钩子。
 
 > 要求 **Node.js ≥ 22.5.0**（`node:sqlite` 发布的版本）。
 
@@ -63,8 +63,10 @@ const users = db.define({
 //   open                            : 构造时是否立即打开连接（默认 true；传 false 则稍后调用 db.open()）
 //   enableForeignKeyConstraints     : 是否强制外键约束（默认 true）
 //   busyTimeout                     : 忙等待超时毫秒数（默认 5000）
+//   statementCache                  : 预编译语句 LRU 缓存大小（默认 128；0 关闭）
 //   journalMode                     : 'DELETE'|'TRUNCATE'|'PERSIST'|'MEMORY'|'WAL'|'OFF'
-//                                     例如 journalMode: 'WAL'——持久化在数据库文件中
+//                                     例如 journalMode: 'WAL'——持久化在数据库文件中；
+//                                     显式传 'DELETE' 可把 WAL 文件切回 DELETE
 //   readBigInts                     : 将 INTEGER 列读为 bigint（默认 false）
 //   enableDoubleQuotedStringLiterals: 透传给 node:sqlite
 //   allowExtension                  : 透传给 node:sqlite
@@ -186,18 +188,47 @@ users.sync(); // 创建 id, created_at, name
 | `NUMERIC`   | `number`  |
 
 支持 `BOOLEAN` 列类型（按 SQLite 类型亲和存为 INTEGER）：绑定时 `true` / `false`
-会自动归一化为 `1` / `0`——insert、update、where 全路径生效。
+会自动归一化为 `1` / `0`——insert、update、where 全路径生效。TypeScript 写入
+类型（`ColumnInputValue`）接受 `boolean`，读回的行仍是 `number`，与 SQLite
+实际存储一致。
 
 可空性规则：
 
 - **没有** `notNull` 的列，在行中是 `T | null`，插入时可选，且可以显式传 `null`。
-- `autoIncrement`/`primaryKey` 列被视为非空，插入时可选。
+- `INTEGER PRIMARY KEY` 是 SQLite 的 rowid 别名，插入时可省略（SQLite 自动
+  分配下一个 rowid）；其他类型的主键必须提供。`WITHOUT ROWID` 表没有 rowid
+  别名，因此所有主键列都必须提供。
 
 ```ts
 type User = RowOf<typeof usersSchema>;    // { id: number; name: string; ... }
 type NewUser = InsertOf<typeof usersSchema>;
 type UserPatch = PatchOf<typeof usersSchema>;
 ```
+
+### 复合主键与 WITHOUT ROWID
+
+一张表可以声明多个 `primaryKey` 列。Sqlo 会生成 SQLite 的表级
+`PRIMARY KEY (a, b)` 约束（若在每列上都写 `PRIMARY KEY`，SQLite 会直接报错），
+并支持主键通常是复合键的 `WITHOUT ROWID` 表：
+
+```ts
+const memberships = db.define({
+  name: 'memberships',
+  withoutRowId: true,
+  columns: {
+    orgId:  { type: 'INTEGER', primaryKey: true },
+    userId: { type: 'INTEGER', primaryKey: true },
+    role:   { type: 'TEXT' },
+  },
+});
+memberships.sync();
+```
+
+`findById()` 只适用于单列主键；在复合主键表上它会抛出错误并提示改用
+`findOne({ orgId, userId })`，而不是只匹配第一个主键列、静默读到错误的行。
+`STRICT` 与 `WITHOUT ROWID` 可以同时使用（`WITHOUT ROWID, STRICT`）。
+`WITHOUT ROWID` 表不能使用 `AUTOINCREMENT`（它依赖 rowid），`define()` 阶段
+就会报错。
 
 ### 注释仅供文档参考
 
@@ -325,9 +356,20 @@ users.query().groupBy('age').having({ age: { gte: 30 } }).all();
 users.query().orderBy('age', 'DESC').limit(10).offset(20).all();
 users.query().distinct().select('age').all();
 
+// 投影与 GROUP BY 也接受 sql 片段（别名 / 聚合）。
+users.query()
+  .select(sql`COUNT(*) AS "n"`, sql`status`)
+  .groupBy(sql`status`)
+  .all();
+
+// 只有 OFFSET 也是合法的：编译为 `LIMIT -1 OFFSET ?`。
+users.query().offset(20).all();
+
 // 查看编译后的 SQL 和参数，便于调试。
 const { sql, params } = users.query().where({ age: { gte: 18 } }).toSql();
 ```
+
+`count()` 会尊重构造器的 `limit()` / `offset()`（统计该查询实际会返回的行数）。传给 `where()` / `orWhere()` 的 ``sql`...` `` 片段若包含顶层 `AND` / `OR`，会自动加括号，避免其内部优先级泄漏到外层条件。
 
 ## 安全的 SQL 组合
 
@@ -365,19 +407,30 @@ import { Sqlo, reflectTableSchema, schemaDiff, type TableDef } from '@chaeco/sql
 
 const db = new Sqlo({ path: './app.db' });
 
-// 代码期望的 schema。
+// 代码期望的 schema（email 是新增列）。
 const desired: TableDef = {
   name: 'users',
-  columns: { id: { type: 'INTEGER', primaryKey: true }, age: { type: 'INTEGER' } },
+  columns: {
+    id: { type: 'INTEGER', primaryKey: true },
+    age: { type: 'INTEGER' },
+    email: { type: 'TEXT' },
+  },
 };
 
-// 数据库当前实际结构。
+// 数据库当前实际结构（还是旧 schema）。
 const actual = reflectTableSchema(db, 'users');
 
 const diff = schemaDiff(actual, desired);
 // diff.addedColumns  → ['email']
 // diff.statements    → ['ALTER TABLE "users" ADD COLUMN "email" TEXT;']
 ```
+
+反射能看到的就是 SQLite 通过 PRAGMA 暴露的东西：列、类型名、可空性、默认值、
+主键、索引、`STRICT` / `WITHOUT ROWID`，以及外键（`PRAGMA foreign_key_list`）。
+列级 `CHECK` 与 `COLLATE` **无法**通过 PRAGMA 读回——反射结构与代码 schema
+做 diff 时，这些列会被报告为差异，请以 schema 文件 / 迁移为准。表达式默认值
+（`CURRENT_TIMESTAMP`、`(datetime('now'))` 等）以片段形式返回，因此不会产生
+假变更。
 
 或直接对比两个 schema 对象：
 
@@ -463,8 +516,11 @@ db.migrationStatus(loadMigrationsSync('./migrations'));
   已应用状态。
 - 运行器通过内部 `_sqlo_migrations` 表按名称跟踪已应用的迁移，因此重复调用
   `migrate()` 是空操作。
+- 已应用的迁移会做 checksum 校验：修改已经跑过的迁移会抛 checksum mismatch，
+  而不是默默保留旧结构。早期没有 checksum 的行会在下一次 `migrate()` 时回填。
 - SQL 文件只处理 `up`。对于 `up`/`down` 成对迁移，使用默认导出 `MigrationDef`
-  的 `.js`/`.cjs` 文件，或直接内联传入定义：
+  的 `.js`/`.cjs` 文件，或直接内联传入定义。`migrate()` 只执行 `up`，`down`
+  是给你自己工具链用的元数据：
 
 ```ts
 db.migrate([
@@ -536,14 +592,13 @@ await db.transaction(async (tx) => {
 await db.migrate(migrations, { schema: 'main' });
 ```
 
-回调收到显式的 `tx` 句柄：通过它执行的每个操作都在事务内部运行，不会被其他工
-作交错。用 `tx.model(...)` 获取绑定到该事务的模型类型安全副本——这是事务内
-模型操作的推荐写法。事务打开期间，`db` 级操作（包括在 `db.define()` 模型上
-await 的调用）会直接加入当前事务（连接语义，与同步侧 `Sqlo` 一致）。嵌套事务
-使用 `tx.transaction(async (inner) => { ... })`（SAVEPOINT）。
+回调收到显式的 `tx` 句柄：通过它执行的每个操作都在事务内部运行，不会被其他工作交错。用 `tx.model(...)` 获取绑定到该事务的模型类型安全副本——这是事务内模型操作的推荐写法。在事务回调内部 await 的 `db` 级操作（包括 `db.define()` 模型上的调用）会加入当前事务（连接语义，与同步侧 `Sqlo` 一致）；但**共享同一连接的并发请求不会加入**，它们会排队到事务结束，因此两个请求不可能互相提交或回滚对方的写入。嵌套事务使用 `tx.transaction(async (inner) => { ... })`（SAVEPOINT）。
 
-> **诚实声明：** 底层 SQLite 仍然是同步且单写者的。`AsyncSqlo` 只是避免事件
-> 循环阻塞——它**不会**让 SQLite 并发，多进程写入仍会表现为锁超时错误。
+连接自省方法与同步类对齐：`isOpen`、`version()`、`tableExists()`、`attach()` / `detach()`、`databaseList()`。在事务回调内调用 `close()` / `backup()` 会直接抛错（SQLite 不能在事务中 VACUUM，关闭连接会让回调失去事务）。
+
+`AsyncSqloOptions` 支持与 `Sqlo` 相同的 `onLog` / `logLevel`：查询、事务与连接事件在 worker 内产生并转发到主线程；`define` / `migrate` 事件在主线程产生。回调运行在主线程，可安全接应用侧日志。
+
+> **诚实声明：** 底层 SQLite 仍然是同步且单写者的。`AsyncSqlo` 只是避免事件循环阻塞——它**不会**让 SQLite 并发，多进程写入仍会表现为锁超时错误。
 
 ## 原始访问
 
@@ -608,6 +663,10 @@ db.transaction(() => {
 
 建议：每个进程只用一个 `Sqlo` 连接。若需要并发或不想阻塞调用方，请使用
 `AsyncSqlo`——它的 worker 线程与非阻塞退避能让事件循环保持空闲。
+
+### 预编译语句与缓存
+
+SQL 编译在小查询的成本中占比很高。每个 `Sqlo` 连接维护一个按 SQL 键控的 LRU 预编译语句缓存（默认 `128` 条；`statementCache: 0` 关闭，`db.clearStatementCache()` 手动清空）。SQLite 会在 DDL 变更后自动重新预编译缓存语句，因此 `exec('ALTER TABLE ...')` 后无需手动失效。异步 worker 持有同样的缓存，选项名一致。
 
 ### 大批量插入分块
 
@@ -765,7 +824,9 @@ pool.closeAll();       // 关闭所有已打开的用户库
 ```
 
 安全：`userId` 会按 `^[A-Za-z0-9][A-Za-z0-9._-]*$` 校验以防止路径穿越，且文件名
-绝不允许包含路径分隔符。可通过 `fileName` 选项自定义文件命名。
+绝不允许包含路径分隔符。可通过 `fileName` 选项自定义文件命名——两个用户映射到
+同一个文件会直接报错，命名失误不会把两个租户合进一个库。`options.path` 会被
+忽略：`MultiSqlo` 始终由 `dir` + `fileName` 推导路径。
 
 连接按用户缓存，并受 `maxOpen`（默认 `100`）限制：达到上限时，最近最少使用的
 用户连接会被**关闭**并淘汰，再打开新连接。因此托管大量不同租户的服务不会耗尽
@@ -778,11 +839,11 @@ pool.closeAll();       // 关闭所有已打开的用户库
 
 | 类 | 说明 |
 |-------|-------------|
-| `Sqlo` | 核心 ORM——`node:sqlite` `DatabaseSync` 的同步薄封装。 |
+| `Sqlo` | 核心 ORM——`node:sqlite` `DatabaseSync` 的同步薄封装，带预编译语句缓存（`clearStatementCache()`）。 |
 | `Model<Row, Insert, Patch>` | 绑定到单表 schema 的类型化 CRUD，由 `db.define()` 返回。 |
 | `QueryBuilder<Row>` | 流式 SELECT 构造器，由 `model.query()` 返回。 |
 | `MultiSqlo` | 按用户管理独立库实例，实现多租户隔离。 |
-| `AsyncSqlo` | 可选的 worker 线程封装，避免事件循环阻塞（完整 ORM 面镜像为异步类）。 |
+| `AsyncSqlo` | 可选的 worker 线程封装，避免事件循环阻塞（完整 ORM 面镜像为异步类，另有 `version()` / `tableExists()` / `attach()` / `databaseList()`）。 |
 | `AsyncModel<Row, Insert, Patch>` | `Model` 的异步 CRUD 镜像，由 `AsyncSqlo#define()` 创建。 |
 | `AsyncQueryBuilder<Row>` | 流式异步 SELECT 构造器，由 `AsyncModel#query()` 返回——链式同步，终结调用各一次 RPC。 |
 | `SQLITE` | 命名的 SQLite 结果码（如 `SQLITE.BUSY`、`SQLITE.CONSTRAINT`），配合 `isBusyError` / `isConstraintError` 做错误处理。 |
@@ -809,7 +870,7 @@ pool.closeAll();       // 关闭所有已打开的用户库
 `ColumnDef`、`IndexDef`、`RefAction`、`SqliteType`、`RowOf`、`InsertOf`、
 `PatchOf`、`WhereExpr`、`WhereValue`、`WhereOps`、`OrderDir`、`SqlFragment`、
 `Ident`、`MigrationDef`、`MigrationStatus`、`SqlOptions`、`AsyncExecutor`、
-`AsyncTransaction`、`TypeToJs`、`ColumnValue`。
+`AsyncTransaction`、`TypeToJs`、`ColumnValue`、`ColumnInputValue`。
 
 ## 设计原则
 
@@ -820,7 +881,8 @@ pool.closeAll();       // 关闭所有已打开的用户库
 3. **默认参数绑定。** 每条生成的查询都绑定参数；通过 ORM 进行 SQL 注入不是
    一条可行路径。
 4. **仅支持 SQLite。** 没有跨数据库抽象，没有模拟能力。
-5. **范围小。** Schema、模型、查询构造器、类型映射、迁移。就这些。
+5. **范围小。** Schema、模型、查询构造器、类型映射、迁移，以及一个小小的
+   语句缓存。没有连接池、没有钩子、没有魔法。
 
 ### 明确的非目标
 
@@ -829,6 +891,24 @@ pool.closeAll();       // 关闭所有已打开的用户库
 - ❌ 模拟跨进程锁
 - ❌ 强制异步
 - ❌ 默认引入第三方原生包
+
+### 已知限制
+
+- **反射只覆盖 PRAGMA 能看到的东西。** 外键（表/列/动作）现在通过
+  `PRAGMA foreign_key_list` 读取；列级 `CHECK` 与 `COLLATE` 仍读不回来，
+  反射结构与代码 schema 做 diff 时会被报告为差异；表达式默认值以片段而非
+  字符串返回。
+- **`readBigInts: true` 只是运行时开关。** 行里是 `bigint`，但生成的类型仍写
+  `number`；目前没有按连接区分的类型参数。
+- **插入用两条语句解析行。** `INSERT ... RETURNING` 返回的是 AFTER 触发器
+  执行前的值，所以 Sqlo 保持 `INSERT` + `SELECT` 以返回最终行；语句缓存只剩
+  多一次执行的代价。
+- **迁移只有 up。** `down` 不会执行。已应用迁移会做 checksum 校验（修改会抛
+  错）；早期没有 checksum 的行会在下一次 `migrate()` 时回填一次。
+- **没有查询超时/取消。** SQLite 在 worker 内同步执行，长语句会让 Promise 一直
+  等待；调用方需要超时请自行 `Promise.race`。
+- **语句缓存按条数而非内存限制。** 生成大量不同 SQL 的工作负载应调小
+  `statementCache` 或关闭。
 
 ## 开发
 

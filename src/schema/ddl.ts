@@ -60,7 +60,17 @@ function escapeDefaultLiteral(value: unknown): string {
  * @returns A fragment like `TEXT NOT NULL DEFAULT 'draft'` or
  *   `INTEGER PRIMARY KEY AUTOINCREMENT`.
  */
-export function columnDDL(col: ColumnDef<string>): string {
+export interface ColumnDDLOptions {
+  /**
+   * Omit the column-level PRIMARY KEY clause. Used when a table has a
+   * composite primary key: SQLite only accepts a table-level constraint in
+   * that case. AUTOINCREMENT is impossible without PRIMARY KEY and is
+   * therefore omitted too (validation rejects that combination earlier).
+   */
+  omitPrimaryKey?: boolean;
+}
+
+export function columnDDL(col: ColumnDef<string>, options?: ColumnDDLOptions): string {
   const parts: string[] = [];
 
   // The type is emitted verbatim, so reject anything that could carry SQL
@@ -73,8 +83,19 @@ export function columnDDL(col: ColumnDef<string>): string {
   }
   parts.push(col.type.toUpperCase());
 
-  if (col.primaryKey) parts.push('PRIMARY KEY');
-  if (col.autoIncrement) parts.push('AUTOINCREMENT');
+  if (col.autoIncrement) {
+    // SQLite only accepts AUTOINCREMENT on the single INTEGER PRIMARY KEY.
+    // Validate here too: this function is public and can be called without
+    // going through define()/validateSchema().
+    if (!col.primaryKey || options?.omitPrimaryKey || col.type.toUpperCase() !== 'INTEGER') {
+      throw new Error('AUTOINCREMENT requires a single-column INTEGER PRIMARY KEY.');
+    }
+  }
+
+  if (col.primaryKey && !options?.omitPrimaryKey) {
+    parts.push('PRIMARY KEY');
+    if (col.autoIncrement) parts.push('AUTOINCREMENT');
+  }
   if (col.notNull) parts.push('NOT NULL');
   if (col.unique) parts.push('UNIQUE');
   if (col.collate !== undefined) {
@@ -127,9 +148,36 @@ export function tableDDL(schema: TableDef): string {
   const lines: string[] = [];
   const colNames = Object.keys(schema.columns);
 
+  // A composite primary key can only be expressed as a table-level
+  // constraint. Emitting PRIMARY KEY on every column would make SQLite
+  // reject the DDL ("table has more than one primary key") and would make
+  // WITHOUT ROWID tables — whose primary key is usually composite —
+  // impossible to create.
+  const pkColumns = colNames.filter((name) => schema.columns[name]!.primaryKey);
+  const compositePk = pkColumns.length > 1;
+  if (schema.withoutRowId) {
+    const auto = colNames.find((name) => schema.columns[name]!.autoIncrement);
+    if (auto !== undefined) {
+      throw new Error(`Column "${auto}": AUTOINCREMENT is not allowed in a WITHOUT ROWID table.`);
+    }
+  }
+  if (compositePk) {
+    const auto = pkColumns.find((name) => schema.columns[name]!.autoIncrement);
+    if (auto !== undefined) {
+      throw new Error(
+        `Column "${auto}": AUTOINCREMENT cannot be combined with a composite primary key.`
+      );
+    }
+  }
+
   for (const name of colNames) {
     const col = schema.columns[name]!;
-    lines.push(`  ${quoteIdent(name)} ${columnDDL(col)}`);
+    const columnOptions = compositePk ? { omitPrimaryKey: true } : undefined;
+    lines.push(`  ${quoteIdent(name)} ${columnDDL(col, columnOptions)}`);
+  }
+
+  if (compositePk) {
+    lines.push(`  PRIMARY KEY (${pkColumns.map((c) => quoteIdent(c)).join(', ')})`);
   }
 
   // Table-level CHECK constraints
@@ -148,9 +196,14 @@ export function tableDDL(schema: TableDef): string {
   const body = lines.join(',\n');
   let sql = `CREATE TABLE IF NOT EXISTS ${quoteIdent(schema.name)} (\n${body}\n)`;
 
-  if (schema.strict) sql += ' STRICT';
-  if (schema.withoutRowId) sql += ' WITHOUT ROWID';
+  // SQLite table options are comma-separated. `STRICT WITHOUT ROWID` is a
+  // syntax error; `WITHOUT ROWID, STRICT` is the documented spelling.
+  const tableOptions: string[] = [];
+  if (schema.withoutRowId) tableOptions.push('WITHOUT ROWID');
+  if (schema.strict) tableOptions.push('STRICT');
+  if (tableOptions.length > 0) sql += ` ${tableOptions.join(', ')}`;
 
+  return sql;
   return sql;
 }
 
@@ -186,7 +239,13 @@ export function indexDDLs(schema: TableDef): string[] {
     const unique = idx.unique ? 'UNIQUE ' : '';
     let sql = `CREATE ${unique}INDEX IF NOT EXISTS ${quoteIdent(idx.name)} ON ${quoteIdent(schema.name)} (${colList})`;
     if (idx.where) {
-      sql += ` WHERE ${toFragment(idx.where).text}`;
+      const predicate = toFragment(idx.where);
+      if (predicate.params.length > 0) {
+        throw new Error(
+          `Index "${idx.name}": WHERE clause cannot contain bound parameters.`,
+        );
+      }
+      sql += ` WHERE ${predicate.text}`;
     }
     return sql;
   });

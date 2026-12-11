@@ -177,7 +177,7 @@ describe('table options', () => {
         value: { type: 'TEXT' },
       },
     });
-    assert.match(ddl, /\) STRICT WITHOUT ROWID$/);
+    assert.match(ddl, /\) WITHOUT ROWID, STRICT$/);
   });
 });
 describe('DDL identifier safety', () => {

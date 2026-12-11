@@ -71,6 +71,8 @@ export class MultiSqlo<const B extends BaseColumns = {}> {
   readonly #maxOpen: number;
   /** Map iteration order is LRU order: oldest first, most-recent last. */
   readonly #instances = new Map<string, Sqlo<B>>();
+  /** File name → owning userId. Two users must never share one file. */
+  readonly #fileOwners = new Map<string, string>();
 
   /**
    * @param opts Directory to store per-user databases, baseline migrations,
@@ -132,6 +134,13 @@ export class MultiSqlo<const B extends BaseColumns = {}> {
         `fileName() for "${userId}" must be a plain file name, got "${String(fileName)}".`,
       );
     }
+    const owner = this.#fileOwners.get(fileName);
+    if (owner !== undefined && owner !== userId) {
+      throw new Error(
+        `fileName() maps both "${owner}" and "${userId}" to "${fileName}" — ` +
+        'each tenant must have its own database file.',
+      );
+    }
 
     const path = join(this.#dir, fileName);
 
@@ -143,16 +152,25 @@ export class MultiSqlo<const B extends BaseColumns = {}> {
       const oldest = this.#instances.keys().next().value;
       if (oldest === undefined) break;
       const evicted = this.#instances.get(oldest);
-      this.#instances.delete(oldest);
+      // Close before dropping the cache entry: a failed close (e.g. an open
+      // transaction) must leave the pool consistent, not leak a connection.
       evicted?.close();
+      this.#instances.delete(oldest);
+      const evictedFile = this.#fileName(oldest);
+      if (this.#fileOwners.get(evictedFile) === oldest) {
+        this.#fileOwners.delete(evictedFile);
+      }
     }
 
-    const db = new Sqlo({ path, ...(this.#options ?? {}) });
+    // Force the per-user path and an open connection: spreading `options`
+    // after `path` would let a caller-supplied `options.path` override it
+    // and make every tenant share one database; `open: false` would make
+    // the baseline migration fail on a closed connection.
+    const db = new Sqlo({ ...(this.#options ?? {}), open: true, path });
     // Migrations are applied unconditionally and idempotently: the version
     // table records what is already applied, so this is a no-op for migrated
     // databases — and it heals a database file that a previous crash left
-    // behind before its baseline migrations finished (the old "file is new"
-    // check skipped migration in exactly that case).
+    // behind before its baseline migrations finished.
     if (this.#migrations.length > 0) {
       try {
         db.migrate(this.#migrations);
@@ -164,6 +182,7 @@ export class MultiSqlo<const B extends BaseColumns = {}> {
       }
     }
     this.#instances.set(userId, db);
+    this.#fileOwners.set(fileName, userId);
     return db;
   }
 
@@ -182,17 +201,39 @@ export class MultiSqlo<const B extends BaseColumns = {}> {
     if (db) {
       db.close();
       this.#instances.delete(userId);
+      const fileName = this.#fileName(userId);
+      if (this.#fileOwners.get(fileName) === userId) {
+        this.#fileOwners.delete(fileName);
+      }
     }
   }
 
   /**
-   * Close every open user database and clear the cache.
+   * Close every open user database.
+   *
+   * Every instance is attempted. An instance that cannot close (e.g. it
+   * still has an open transaction) stays in the cache so the caller can
+   * retry after fixing the cause — a failed close must not leak a
+   * connection outside the pool.
    */
   closeAll(): void {
-    for (const db of this.#instances.values()) {
-      db.close();
+    let firstError: unknown;
+    const failed = new Map<string, Sqlo<B>>();
+    for (const [userId, db] of this.#instances) {
+      try {
+        db.close();
+      } catch (err) {
+        failed.set(userId, db);
+        firstError ??= err;
+      }
     }
     this.#instances.clear();
+    this.#fileOwners.clear();
+    for (const [userId, db] of failed) {
+      this.#instances.set(userId, db);
+      this.#fileOwners.set(this.#fileName(userId), userId);
+    }
+    if (firstError !== undefined) throw firstError;
   }
 
   /**

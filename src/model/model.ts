@@ -3,7 +3,7 @@
  */
 
 import type { TableDef, WhereExpr, SqlFragment } from '../schema/types';
-import { quoteIdent } from '../query/sql';
+import { quoteIdent, raw } from '../query/sql';
 import { tableDDL, indexDDLs } from '../schema/ddl';
 import { QueryBuilder, type Executor } from '../query/query-builder';
 
@@ -20,9 +20,16 @@ import { QueryBuilder, type Executor } from '../query/query-builder';
  * Validate that every key in `data` is a declared column of the table.
  * Unknown keys are a programming error — surface them eagerly.
  */
-export function validateKeys(schema: TableDef, table: string, data: unknown): void {
+export function validateKeys(
+  schema: TableDef,
+  table: string,
+  data: unknown,
+  knownColumns?: ReadonlySet<string>,
+): void {
   if (typeof data !== 'object' || data === null) return;
-  const colSet = new Set(Object.keys(schema.columns));
+  // Models precompute this set once; the standalone helper (kept for API
+  // compatibility and the async layer) falls back to building it here.
+  const colSet = knownColumns ?? new Set(Object.keys(schema.columns));
   for (const key of Object.keys(data as Record<string, unknown>)) {
     if (!colSet.has(key)) {
       throw new Error(
@@ -115,6 +122,8 @@ export function resolveAfterInsertSql(
 export class Model<Row extends Record<string, unknown>, Insert, Patch> {
   readonly #schema: TableDef;
   readonly #exec: Executor;
+  readonly #columnNames: ReadonlySet<string>;
+  readonly #pkCols: string[];
   readonly table: string;
 
   /**
@@ -125,6 +134,10 @@ export class Model<Row extends Record<string, unknown>, Insert, Patch> {
     this.#exec = exec;
     this.#schema = schema;
     this.table = schema.name;
+    // Validation runs on every insert/update; deriving these once keeps a
+    // 10k-row insertMany from allocating 10k Sets.
+    this.#columnNames = new Set(Object.keys(schema.columns));
+    this.#pkCols = pkColumns(schema);
   }
 
   // ---- Schema sync ----
@@ -146,7 +159,7 @@ export class Model<Row extends Record<string, unknown>, Insert, Patch> {
    * Insert a row and return the full row.
    */
   insert(data: Insert): Row {
-    validateKeys(this.#schema, this.table, data);
+    validateKeys(this.#schema, this.table, data, this.#columnNames);
     const { sql, values } = buildInsertSql(this.#schema, this.table, data);
     const result = this.#exec.prepare(sql).run(...values);
     // `run().lastInsertRowid` is correct even for INSERT ... DEFAULT VALUES.
@@ -221,10 +234,18 @@ export class Model<Row extends Record<string, unknown>, Insert, Patch> {
    * Returns undefined if no rowid-based key column is found — use findOne() instead.
    */
   findById(id: number | bigint | string): Row | undefined {
-    const pkCols = pkColumns(this.#schema);
+    const pkCols = this.#pkCols;
     if (pkCols.length === 0) {
       throw new Error(
         `Table "${this.table}" has no primary key column defined. Use findOne() instead.`,
+      );
+    }
+    if (pkCols.length > 1) {
+      // Matching only the first key column would return an arbitrary row of
+      // the composite key — a lookup that silently reads the wrong record.
+      throw new Error(
+        `Table "${this.table}" has a composite primary key (${pkCols.join(', ')}). ` +
+        'Use findOne({ ... }) with all key columns instead.',
       );
     }
     const where: Record<string, unknown> = {};
@@ -264,7 +285,7 @@ export class Model<Row extends Record<string, unknown>, Insert, Patch> {
    * The `where` argument is required — use `db.exec(...)` or model query builder for bulk updates.
    */
   update(patch: Patch, where: WhereExpr<Partial<Row>> | SqlFragment): number {
-    validateKeys(this.#schema, this.table, patch);
+    validateKeys(this.#schema, this.table, patch, this.#columnNames);
     // Explicit `undefined` means "not patched" (matching the PatchOf type) —
     // never bind it, node:sqlite would reject it with an opaque TypeError.
     const patchEntries = Object.entries(patch as Record<string, unknown>).filter(
@@ -285,7 +306,7 @@ export class Model<Row extends Record<string, unknown>, Insert, Patch> {
       );
     }
 
-    const updateSql = `UPDATE ${quoteIdent(this.table)} SET ${setClause}${clause}`;
+    const updateSql = `UPDATE ${quoteIdent(this.table)} SET ${setClause} ${clause}`;
     const stmt = this.#exec.prepare(updateSql);
     const result = stmt.run(...patchValues, ...params);
     return Number(result.changes);
@@ -307,7 +328,7 @@ export class Model<Row extends Record<string, unknown>, Insert, Patch> {
       );
     }
 
-    const stmt = this.#exec.prepare(`DELETE FROM ${quoteIdent(this.table)}${clause}`);
+    const stmt = this.#exec.prepare(`DELETE FROM ${quoteIdent(this.table)} ${clause}`);
     const result = stmt.run(...params);
     return Number(result.changes);
   }
@@ -341,7 +362,9 @@ export class Model<Row extends Record<string, unknown>, Insert, Patch> {
    * Uses a LIMIT 1 query — faster than count() on large tables.
    */
   exists(where: WhereExpr<Partial<Row>> | SqlFragment): boolean {
-    return this.findOne(where) !== undefined;
+    // SELECT 1 ... LIMIT 1 — never materialize the row (or a BLOB column)
+    // just to answer a boolean question.
+    return this.query().select(raw('1')).where(where as WhereExpr<Row>).first() !== undefined;
   }
 
   // ---- Query builder ----

@@ -4,19 +4,30 @@
  */
 
 import type { SqlFragment, WhereExpr, WhereOps, WhereCondition, JoinClause, OrderDir } from '../schema/types';
+import { SQL_FRAGMENT } from '../schema/types';
 import { isFragment, quoteIdent, quoteTable } from './sql';
 
 // ---------------------------------------------------------------------------
 // Internal query state
 // ---------------------------------------------------------------------------
 
+interface SqlPart {
+  text: string;
+  params: unknown[];
+}
+
+interface SelectItem extends SqlPart {
+  /** True for a plain identifier (the only shape COUNT(DISTINCT col) can use). */
+  simple: boolean;
+}
+
 interface QBState {
-  selectCols: string[] | null;
+  selectCols: SelectItem[] | null;
   distinct: boolean;
   table: string;
   joins: JoinClause[];
   whereGroups: WhereCondition[];
-  groupBys: string[];
+  groupBys: SqlPart[];
   havings: WhereCondition[];
   orderBys: { col: string; dir: string; params: unknown[] }[];
   limitV: number | null;
@@ -86,8 +97,12 @@ export class QueryBuilder<Row extends Record<string, unknown> = Record<string, u
    * Restrict the SELECT to the given columns (quoted as identifiers).
    * Calling with no arguments resets to `SELECT *`.
    */
-  select(...cols: string[]): this {
-    this.#s.selectCols = cols.map((c) => quoteIdent(c));
+  select(...cols: (string | SqlFragment)[]): this {
+    this.#s.selectCols = cols.map((c) =>
+      typeof c === 'string'
+        ? { text: quoteIdent(c), params: [], simple: true }
+        : { text: c.text, params: [...c.params], simple: false },
+    );
     return this;
   }
 
@@ -150,18 +165,24 @@ export class QueryBuilder<Row extends Record<string, unknown> = Record<string, u
    * Prefer `where(sql\`...\`)` for safety.
    */
   raw(fragment: SqlFragment | string): this {
-    if (typeof fragment === 'string') {
-      fragment = { text: fragment, params: [], $$sql: true } as unknown as SqlFragment;
-    }
-    this.#s.whereGroups.push({ type: 'AND', fragments: [fragment] });
+    const frag = typeof fragment === 'string'
+      ? { text: fragment, params: [], $$sql: true } as unknown as SqlFragment
+      : fragment;
+    this.#s.whereGroups.push({ type: 'AND', fragments: [parenWrap(frag)] });
     return this;
   }
 
   // ---- GROUP / HAVING / ORDER ----
 
   /** GROUP BY the given columns (quoted as identifiers). */
-  groupBy(...cols: string[]): this {
-    this.#s.groupBys.push(...cols.map((c) => quoteIdent(c)));
+  groupBy(...cols: (string | SqlFragment)[]): this {
+    this.#s.groupBys.push(
+      ...cols.map((c) =>
+        typeof c === 'string'
+          ? { text: quoteIdent(c), params: [] }
+          : { text: c.text, params: [...c.params] },
+      ),
+    );
     return this;
   }
 
@@ -193,12 +214,18 @@ export class QueryBuilder<Row extends Record<string, unknown> = Record<string, u
 
   /** LIMIT the number of returned rows (bound as a parameter). */
   limit(n: number): this {
+    if (!Number.isInteger(n) || n < -1) {
+      throw new Error(`Invalid limit: ${String(n)}. Expected an integer >= -1.`);
+    }
     this.#s.limitV = n;
     return this;
   }
 
   /** OFFSET the result window (bound as a parameter; usually paired with `limit()`). */
   offset(n: number): this {
+    if (!Number.isInteger(n) || n < 0) {
+      throw new Error(`Invalid offset: ${String(n)}. Expected an integer >= 0.`);
+    }
     this.#s.offsetV = n;
     return this;
   }
@@ -231,7 +258,10 @@ export class QueryBuilder<Row extends Record<string, unknown> = Record<string, u
     let select = 'SELECT ';
     if (this.#s.distinct) select += 'DISTINCT ';
     if (this.#s.selectCols && this.#s.selectCols.length > 0) {
-      select += this.#s.selectCols.join(', ');
+      select += this.#s.selectCols.map((c) => c.text).join(', ');
+      // SELECT-list parameters come first in the statement text, so they
+      // must be bound before JOIN / WHERE / ... parameters.
+      for (const c of this.#s.selectCols) params.push(...c.params);
     } else {
       select += '*';
     }
@@ -253,7 +283,8 @@ export class QueryBuilder<Row extends Record<string, unknown> = Record<string, u
 
     // GROUP BY
     if (this.#s.groupBys.length > 0) {
-      parts.push(`GROUP BY ${this.#s.groupBys.join(', ')}`);
+      parts.push(`GROUP BY ${this.#s.groupBys.map((g) => g.text).join(', ')}`);
+      for (const g of this.#s.groupBys) params.push(...g.params);
     }
 
     // HAVING
@@ -266,9 +297,19 @@ export class QueryBuilder<Row extends Record<string, unknown> = Record<string, u
       for (const o of this.#s.orderBys) params.push(...o.params);
     }
 
-    // LIMIT / OFFSET
-    if (this.#s.limitV !== null) { parts.push('LIMIT ?'); params.push(this.#s.limitV); }
-    if (this.#s.offsetV !== null) { parts.push('OFFSET ?'); params.push(this.#s.offsetV); }
+    // LIMIT / OFFSET. SQLite rejects a bare OFFSET, so an offset without a
+    // limit compiles to `LIMIT -1 OFFSET ?` (SQLite's documented "no limit"
+    // form).
+    if (this.#s.limitV !== null) {
+      parts.push('LIMIT ?');
+      params.push(this.#s.limitV);
+    } else if (this.#s.offsetV !== null) {
+      parts.push('LIMIT -1');
+    }
+    if (this.#s.offsetV !== null) {
+      parts.push('OFFSET ?');
+      params.push(this.#s.offsetV);
+    }
 
     return { sql: parts.join(' '), params };
   }
@@ -292,23 +333,34 @@ export class QueryBuilder<Row extends Record<string, unknown> = Record<string, u
     const params: unknown[] = [];
     let countSql: string;
 
-    if (this.#s.groupBys.length > 0 || this.#s.joins.length > 0) {
+    // Anything that changes which rows the builder returns — a join, a
+    // GROUP BY / HAVING, a LIMIT / OFFSET, or a projection DISTINCT cannot
+    // be reduced to COUNT(*) — is counted by wrapping the compiled query.
+    const needsSubquery =
+      this.#s.groupBys.length > 0 ||
+      this.#s.havings.length > 0 ||
+      this.#s.joins.length > 0 ||
+      this.#s.limitV !== null ||
+      this.#s.offsetV !== null ||
+      (this.#s.distinct &&
+        !(
+          this.#s.selectCols &&
+          this.#s.selectCols.length === 1 &&
+          this.#s.selectCols[0]!.simple
+        ));
+
+    if (needsSubquery) {
       // Wrap in subquery to handle GROUP BY / JOIN row multiplication
       const inner = this.toSql();
       countSql = `SELECT COUNT(*) AS "c" FROM (${inner.sql})`;
       params.push(...inner.params);
     } else if (this.#s.distinct) {
-      // Honour DISTINCT: COUNT(DISTINCT col) for a single projected column,
-      // a DISTINCT subquery for multi-column / whole-row DISTINCT.
-      if (this.#s.selectCols && this.#s.selectCols.length === 1) {
-        countSql = `SELECT COUNT(DISTINCT ${this.#s.selectCols[0]}) AS "c" FROM ${quoteTable(this.#s.table)}`;
-        const whereClause = this.#buildWhereClauses(this.#s.whereGroups, params);
-        if (whereClause) countSql += ` ${whereClause}`;
-      } else {
-        const inner = this.toSql();
-        countSql = `SELECT COUNT(*) AS "c" FROM (${inner.sql})`;
-        params.push(...inner.params);
-      }
+      // needsSubquery is false here, so DISTINCT is over exactly one plain
+      // projected column — the cheap COUNT(DISTINCT col) form.
+      const colText = this.#s.selectCols![0]!.text;
+      countSql = `SELECT COUNT(DISTINCT ${colText}) AS "c" FROM ${quoteTable(this.#s.table)}`;
+      const whereClause = this.#buildWhereClauses(this.#s.whereGroups, params);
+      if (whereClause) countSql += ` ${whereClause}`;
     } else {
       countSql = `SELECT COUNT(*) AS "c" FROM ${quoteTable(this.#s.table)}`;
       const whereClause = this.#buildWhereClauses(this.#s.whereGroups, params);
@@ -382,7 +434,9 @@ export class QueryBuilder<Row extends Record<string, unknown> = Record<string, u
   #clone(): QueryBuilder<Row> {
     const copy = new QueryBuilder<Row>(this.#exec, this.#s.table);
     copy.#s = {
-      selectCols: this.#s.selectCols ? [...this.#s.selectCols] : null,
+      selectCols: this.#s.selectCols
+        ? this.#s.selectCols.map((c) => ({ ...c, params: [...c.params] }))
+        : null,
       distinct: this.#s.distinct,
       table: this.#s.table,
       joins: [...this.#s.joins],
@@ -390,7 +444,7 @@ export class QueryBuilder<Row extends Record<string, unknown> = Record<string, u
         type: g.type,
         fragments: [...g.fragments],
       })),
-      groupBys: [...this.#s.groupBys],
+      groupBys: this.#s.groupBys.map((g) => ({ ...g, params: [...g.params] })),
       havings: this.#s.havings.map((g) => ({
         type: g.type,
         fragments: [...g.fragments],
@@ -423,12 +477,18 @@ export class QueryBuilder<Row extends Record<string, unknown> = Record<string, u
         .join(' AND '),
     );
 
-    // Build group joining: consecutive groups with the same operator join naturally;
-    // when the operator changes, parenthesize the accumulated result only if it is
-    // already compound (multiple conditions), to avoid noisy single-condition parens.
+    // Build the group join left-to-right (the order the caller chained the
+    // conditions). When the operator changes, the accumulated result needs
+    // parentheses only if it is already compound — a single simple condition
+    // does not ("a AND b OR c" is not the same as "(a AND b) OR c", but
+    // "a AND b" where a/b are single conditions is fine).
+    //
+    // Compound-ness is tracked structurally, never by scanning SQL text: a
+    // fragment may legitimately contain the words AND/OR inside a string
+    // literal or subquery.
     let result = groupSqls[0]!;
     let lastOp = nonEmpty[0]!.type;
-    let compound = result.includes(' AND ') || result.includes(' OR ');
+    let compound = nonEmpty[0]!.fragments.length > 1;
 
     for (let i = 1; i < nonEmpty.length; i++) {
       const op = nonEmpty[i]!.type;
@@ -447,7 +507,10 @@ export class QueryBuilder<Row extends Record<string, unknown> = Record<string, u
   }
 
   #objectToFragments(cond: WhereExpr<Row> | SqlFragment): SqlFragment[] {
-    if (isFragment(cond)) return [cond];
+    // A caller-supplied fragment may mix AND/OR at any precedence. Wrapping
+    // it keeps its internal semantics when it is combined with other
+    // conditions ("a OR b" AND c must not become "a OR b AND c").
+    if (isFragment(cond)) return [parenWrap(cond)];
 
     const fragments: SqlFragment[] = [];
     const entries = Object.entries(cond as Record<string, unknown>);
@@ -575,6 +638,63 @@ export class QueryBuilder<Row extends Record<string, unknown> = Record<string, u
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/**
+ * Parenthesize a caller-supplied fragment so its internal AND/OR precedence
+ * cannot leak when the builder combines it with other conditions. The
+ * fragment brand is preserved so nested `sql` template interpolation still
+ * recognizes it as SQL (not a bound value).
+ */
+function parenWrap(fragment: SqlFragment): SqlFragment {
+  // A fragment with a single predicate (`age > 18`) needs no parentheses —
+  // keeping it bare preserves readable SQL. Only a top-level AND/OR can
+  // change meaning when the fragment is combined with other conditions.
+  if (!hasTopLevelBooleanOperator(fragment.text)) return fragment;
+  return {
+    [SQL_FRAGMENT]: true as const,
+    text: `(${fragment.text})`,
+    params: fragment.params,
+  } as unknown as SqlFragment;
+}
+
+/**
+ * Does `text` contain a top-level (unparenthesized, unquoted) AND or OR?
+ * Used to decide whether a caller-supplied boolean fragment must be
+ * parenthesized before it is AND/OR-joined with other conditions.
+ */
+function hasTopLevelBooleanOperator(text: string): boolean {
+  let depth = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const quote = ch;
+      i++;
+      while (i < text.length) {
+        if (text[i] === quote) {
+          if (text[i + 1] === quote) { i++; } else { break; }
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === '[') {
+      const close = text.indexOf(']', i + 1);
+      i = close === -1 ? text.length : close;
+      continue;
+    }
+    if (ch === '(') { depth++; continue; }
+    if (ch === ')') { if (depth > 0) depth--; continue; }
+    if (depth !== 0) continue;
+    if ((ch === 'A' || ch === 'a' || ch === 'O' || ch === 'o')) {
+      const match = /^(AND|OR)\b/i.exec(text.slice(i));
+      if (match) {
+        const before = i === 0 ? '' : text[i - 1]!;
+        if (before === '' || !/[A-Za-z0-9_$]/.test(before)) return true;
+      }
+    }
+  }
+  return false;
+}
 
 function extractValues(arr: readonly unknown[]): unknown[] {
   return arr as unknown[];

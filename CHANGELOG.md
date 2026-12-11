@@ -5,6 +5,88 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.8.0] - 2026-12-11
+
+第二轮全项目审计：修复真实场景下会导致建表失败、租户数据串库、异步事务互相
+吞写、索引静默缺失、分页 SQL 非法、查询结果错误的缺陷，并补上性能与类型层面
+的改进。
+
+### Fixed
+
+- **`STRICT` + `WITHOUT ROWID` 建表失败** — 表选项现在以逗号分隔
+  （`WITHOUT ROWID, STRICT`）；此前生成的 `STRICT WITHOUT ROWID` 是 SQLite
+  语法错误。
+- **复合主键无法建表 / `WITHOUT ROWID` 不可用** — 多列 `primaryKey` 现在生成
+  表级 `PRIMARY KEY (a, b)` 约束，不再在每列上重复 `PRIMARY KEY`；
+  `WITHOUT ROWID` 通常依赖复合主键，因此现在可正常创建与读写。
+- **`offset()` 缺少 `limit()` 时生成非法 SQL** — 编译为 `LIMIT -1 OFFSET ?`；
+  同时 `count()` 现在尊重 `limit()` / `offset()`，与该查询实际返回行数一致。
+- **``where(sql`...`)`` 的 AND/OR 优先级泄漏** — 含顶层 `AND` / `OR` 的片段会
+  自动加括号（简单谓词保持原样），不再把 `a AND (b OR c)` 变成
+  `a AND b OR c` 而静默返回错误行。
+- **异步事务可能合并** — 并发请求的 `db.transaction()` 不再以 SAVEPOINT 加入
+  另一个请求已打开的事务；它会在 FIFO 队列中等待。此前 B 请求的「提交」会
+  随 A 请求的回滚一起消失。事务身份改为 `AsyncLocalStorage` 中的唯一 id，
+  泄漏到事务结束后的继续执行也不会误加入下一个事务。
+- **MultiSqlo 租户共库** — `options.path` 不再覆盖每个租户的独立文件；
+  `fileName()` 映射到同一文件的不同用户会直接报错，而不是共享一个数据库。
+- **索引名跨表冲突被静默忽略** — SQLite 索引名按 schema 全局唯一，
+  `CREATE INDEX IF NOT EXISTS` 会跳过第二个同名索引。`define()` 现在抛出
+  明确错误。
+- **显式 `journalMode: 'DELETE'` 不生效** — 日志模式持久化在文件中，此前显式
+  要求 DELETE 仍停留在 WAL；现在会真正切回。
+- **保存点泄漏** — 嵌套事务回滚现在执行 `ROLLBACK TO` 后再 `RELEASE`，长事务
+  内反复失败不会无限累积 savepoint（同步与 worker 两侧）。
+- **反射默认值导致 `schemaDiff` 假变更** — `DEFAULT NULL`、`CURRENT_TIMESTAMP`、
+  `(datetime('now'))` 等现在以字面量或片段返回，并能与 ``sql`...` `` 默认值比较；
+  引用对象的键顺序、`Date` 默认值也不再产生假差异。
+- **`close()` 中断事务** — 事务中调用同步 `close()` 会抛出明确错误，而不是让
+  外层 `COMMIT` 在重新打开的连接上失败。
+- **异步 worker 参数绑定** — worker 同样把 boolean 归一化为 1/0（Node 22 的
+  node:sqlite 不接受 boolean）；不可克隆参数（如函数）会立即 reject，不再泄漏
+  pending 项。
+- **迁移重名 / 空名** — 同步与异步 `migrate()` 均提前报错，不再让第二个同名
+  迁移被静默跳过。
+- **复合主键 `findById()`** — 单值查找在复合主键表上会抛错并提示使用
+  `findOne({...})`，不再只匹配第一列而返回错误的行。
+- **DDL / schema 校验补强** — `WITHOUT ROWID` 必须有主键；`STRICT` 拒绝
+  `VARCHAR(255)` 等非 STRICT 类型；类型名不得夹带 `NOT NULL` 等约束关键字；
+  `DEFAULT` 片段不得带参数；`references` 与索引名需为合法标识符。
+- **`WITHOUT ROWID` + `AUTOINCREMENT`** — `define()` 与 DDL 生成阶段即报错，
+  不再等到 `sync()` 才收到 SQLite 的模糊错误。
+- **多索引迁移脚本缺少分号** — `schemaDiff` / `generateMigrationSql` 输出的
+  每条索引语句以 `;` 结尾；此前两个新增索引拼在一起执行会报
+  `near "CREATE": syntax error`。
+- **表级 CHECK 顺序误报** — CHECK 约束按集合比较，重新排序不再触发
+  “需要重建表”的警告。
+- **反射被 SQL 注释误导** — `reflectTableSchema` 现在忽略 `--` 与 `/* ... */`
+  注释里的 `STRICT` / `WITHOUT ROWID` / `AUTOINCREMENT` 关键词。
+- **MultiSqlo 关闭健壮性** — 强制以 `open: true` 创建租户连接（`options.open`
+  不再破坏基线迁移）；`closeAll()` 遇到无法关闭的连接会保留实例，方便调用方
+  修复后重试，而不是把连接泄漏到池外。
+- **反射缺少外键** — `reflectTableSchema` 现在通过 `PRAGMA
+  foreign_key_list` 读取外键表/列与 `ON DELETE` / `ON UPDATE` 动作，
+  `NO ACTION` 归一化为未设置，反射 → diff 不再把这些列误报为差异。
+- **迁移漂移无检测** — `_sqlo_migrations` 新增 `checksum` 列（旧表自动 `ALTER
+  TABLE` 补列）；修改已应用的迁移会抛 checksum mismatch，而不是静默保留旧
+  结构。没有 checksum 的旧行会在下一次 `migrate()` 时回填。
+
+### Added
+
+- **预编译语句 LRU 缓存** — `statementCache` 选项（默认 128，0 关闭），同步连接与
+  异步 worker 各自维护；`clearStatementCache()` 手动清空。基准中 5000 次重复查询
+  从约 221ms 降到约 53ms。
+- **类型层写入修正** — `ColumnInputValue` 允许 `BOOLEAN` 列写入 `true` / `false`；
+  `INTEGER PRIMARY KEY` 在插入类型中可省略；`WITHOUT ROWID` 的所有主键列必填。
+- **异步连接自省** — `AsyncSqlo` 新增 `isOpen`、`version()`、`tableExists()`、
+  `attach()` / `detach()`、`databaseList()`，并在事务回调内拒绝 `close()` /
+  `backup()`。
+- **查询构建器片段投影** — `select()` / `groupBy()` 接受 ``sql`...` `` 片段（聚合、
+  别名、表达式），参数按 SQL 出现顺序绑定。
+- **`AsyncSqlo` 行为日志** — 新增与同步侧一致的 `onLog` / `logLevel`；查询、
+  事务与连接事件在 worker 内产生并转发到主线程，`define` / `migrate` 在主线程
+  产生。
+
 ## [0.7.1] - 2026-09-15
 
 本次为 0.7.0 之后的构建 / CI 修复补丁：**运行时行为与 0.7.0 完全一致**，发布的

@@ -15,7 +15,7 @@
  */
 
 import type { TableDef, WhereExpr, SqlFragment, OrderDir } from '../schema/types';
-import { quoteIdent } from '../query/sql';
+import { quoteIdent, raw } from '../query/sql';
 import { tableDDL, indexDDLs } from '../schema/ddl';
 import { QueryBuilder, type Executor } from '../query/query-builder';
 import {
@@ -139,8 +139,8 @@ export class AsyncQueryBuilder<Row extends Record<string, unknown> = Record<stri
 
   // ---- SELECT ----
 
-  /** Restrict the SELECT to the given columns (quoted as identifiers). */
-  select(...cols: string[]): this {
+  /** Restrict the SELECT to columns (quoted) or SQL fragments (aliases, aggregates). */
+  select(...cols: (string | SqlFragment)[]): this {
     this.#qb.select(...cols);
     return this;
   }
@@ -199,8 +199,8 @@ export class AsyncQueryBuilder<Row extends Record<string, unknown> = Record<stri
 
   // ---- GROUP / HAVING / ORDER ----
 
-  /** GROUP BY the given columns (quoted as identifiers). */
-  groupBy(...cols: string[]): this {
+  /** GROUP BY columns (quoted) or SQL fragments (expressions). */
+  groupBy(...cols: (string | SqlFragment)[]): this {
     this.#qb.groupBy(...cols);
     return this;
   }
@@ -303,6 +303,8 @@ export class AsyncQueryBuilder<Row extends Record<string, unknown> = Record<stri
 export class AsyncModel<Row extends Record<string, unknown>, Insert, Patch> {
   readonly #schema: TableDef;
   readonly #exec: AsyncExecutor;
+  readonly #columnNames: ReadonlySet<string>;
+  readonly #pkCols: string[];
   readonly table: string;
 
   /**
@@ -313,6 +315,8 @@ export class AsyncModel<Row extends Record<string, unknown>, Insert, Patch> {
     this.#exec = exec;
     this.#schema = schema;
     this.table = schema.name;
+    this.#columnNames = new Set(Object.keys(schema.columns));
+    this.#pkCols = pkColumns(schema);
   }
 
   // ---- Schema sync ----
@@ -334,7 +338,7 @@ export class AsyncModel<Row extends Record<string, unknown>, Insert, Patch> {
    * Insert a row and return the full row.
    */
   async insert(data: Insert): Promise<Row> {
-    validateKeys(this.#schema, this.table, data);
+    validateKeys(this.#schema, this.table, data, this.#columnNames);
     const { sql, values } = buildInsertSql(this.#schema, this.table, data);
     const result = await this.#exec.run(sql, ...values);
     // `run().lastInsertRowid` is correct even for INSERT ... DEFAULT VALUES,
@@ -407,10 +411,16 @@ export class AsyncModel<Row extends Record<string, unknown>, Insert, Patch> {
    * Accepts number / bigint for INTEGER keys and string for TEXT/UUID keys.
    */
   async findById(id: number | bigint | string): Promise<Row | undefined> {
-    const pkCols = pkColumns(this.#schema);
+    const pkCols = this.#pkCols;
     if (pkCols.length === 0) {
       throw new Error(
         `Table "${this.table}" has no primary key column defined. Use findOne() instead.`,
+      );
+    }
+    if (pkCols.length > 1) {
+      throw new Error(
+        `Table "${this.table}" has a composite primary key (${pkCols.join(', ')}). ` +
+        'Use findOne({ ... }) with all key columns instead.',
       );
     }
     const where: Record<string, unknown> = {};
@@ -444,7 +454,7 @@ export class AsyncModel<Row extends Record<string, unknown>, Insert, Patch> {
    * The `where` argument is required.
    */
   async update(patch: Patch, where: WhereExpr<Partial<Row>> | SqlFragment): Promise<number> {
-    validateKeys(this.#schema, this.table, patch);
+    validateKeys(this.#schema, this.table, patch, this.#columnNames);
     // Explicit `undefined` means "not patched" (matching the PatchOf type) —
     // never bind it, node:sqlite would reject it with an opaque TypeError.
     const patchEntries = Object.entries(patch as Record<string, unknown>).filter(
@@ -466,7 +476,7 @@ export class AsyncModel<Row extends Record<string, unknown>, Insert, Patch> {
     }
 
     const result = await this.#exec.run(
-      `UPDATE ${quoteIdent(this.table)} SET ${setClause}${clause}`,
+      `UPDATE ${quoteIdent(this.table)} SET ${setClause} ${clause}`,
       ...patchValues,
       ...params,
     );
@@ -516,7 +526,7 @@ export class AsyncModel<Row extends Record<string, unknown>, Insert, Patch> {
 
   /** Check if at least one row matches the condition (LIMIT 1 query). */
   async exists(where: WhereExpr<Partial<Row>> | SqlFragment): Promise<boolean> {
-    return (await this.findOne(where)) !== undefined;
+    return (await this.query().select(raw('1')).where(where as WhereExpr<Row>).first()) !== undefined;
   }
 
   // ---- Query builder ----

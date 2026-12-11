@@ -604,7 +604,9 @@ describe('AsyncSqlo migrations', () => {
     assert.ok(status[0]!.appliedAt, 'appliedAt is a non-empty timestamp');
 
     // Re-running is a no-op.
-    const again = await db.migrate([{ name: '0001_init', up: '' }]);
+    const again = await db.migrate([
+      { name: '0001_init', up: 'CREATE TABLE IF NOT EXISTS m1 (id INTEGER)' },
+    ]);
     assert.equal(again.length, 0);
   });
 

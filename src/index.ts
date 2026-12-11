@@ -45,6 +45,7 @@ export type {
 
   TypeToJs,
   ColumnValue,
+  ColumnInputValue,
   RowOf,
   InsertOf,
   PatchOf,

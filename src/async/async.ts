@@ -27,18 +27,25 @@ import { dirname, resolve } from 'node:path';
 import type { AsyncExecutor, AsyncTransaction } from './async-model';
 import { AsyncModel } from './async-model';
 import type { TableDef, RowOf, InsertOf, PatchOf, MigrationDef, MigrationStatus, BaseColumns, WithBaseColumns } from '../schema/types';
-import type { SqliteJournalMode } from '../core/sqlo';
+import { isSqliteJournalMode, type SqliteJournalMode } from '../core/sqlo';
+import { quoteIdent } from '../query/sql';
 import { validateSchema, schemaHasReferences } from '../schema/validate';
 import {
   ensureMigrationTableSql,
   migrationTableExistsSql,
+  migrationTableInfoSql,
+  ensureMigrationChecksumColumnSql,
   getAppliedMigrationsSql,
+  getAppliedChecksumsSql,
+  backfillChecksumSql,
   insertMigrationRecordSql,
+  migrationChecksum,
   computePending,
 } from '../migration/migration';
 import type { MigrateOptions } from '../core/sqlo';
 import { isBusyError } from '../core/error';
 import type { SqliteErrorLike } from '../core/error';
+import { shouldLog, type LogEntry, type LogEvent, type LogLevel } from '../core/logging';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -77,6 +84,14 @@ interface WorkerResponse {
   };
 }
 
+/** Unsolicited log event from the worker (not tied to a request id). */
+interface WorkerLogMessage {
+  type: 'log';
+  entry: LogEntry;
+}
+
+type WorkerIncoming = WorkerResponse | WorkerLogMessage;
+
 // ---------------------------------------------------------------------------
 // AsyncSqlo
 // ---------------------------------------------------------------------------
@@ -99,11 +114,24 @@ export interface AsyncSqloOptions<B extends BaseColumns = BaseColumns> {
    */
   busyTimeout?: number | undefined;
   /**
+   * Maximum number of prepared statements cached inside the worker.
+   * Defaults to `128`; pass `0` to disable caching.
+   */
+  statementCache?: number | undefined;
+  /**
    * Journal mode applied via `PRAGMA journal_mode` on open. Defaults to
-   * SQLite's own default (`DELETE`). Use `'WAL'` for concurrent read/write
-   * workloads.
+   * SQLite's default; pass `'DELETE'` explicitly to revert a persistent
+   * WAL file. Use `'WAL'` for concurrent read/write workloads.
    */
   journalMode?: SqliteJournalMode | undefined;
+  /**
+   * Behaviour logging window — the async mirror of `SqloOptions.onLog`.
+   * Query/transaction/connection events are emitted inside the worker and
+   * forwarded to this callback on the main thread.
+   */
+  onLog?: (entry: LogEntry) => void;
+  /** Minimum level emitted through `onLog`. Defaults to `'warn'`. */
+  logLevel?: LogLevel;
   /**
    * Base columns shared by every model defined on this connection. They are
    * merged into each `define()` call's columns before the schema is validated
@@ -152,11 +180,17 @@ export class AsyncSqlo<const B extends BaseColumns = {}> implements AsyncExecuto
    */
   #txDepth = 0;
   /**
-   * Async context of the currently running transaction callback. Operations
-   * awaited from that context join the transaction; operations from any other
-   * context (another concurrent request on the same connection) are queued.
+   * Async context of the currently running transaction callback. The stored
+   * value is the transaction's unique id (not a boolean): a continuation
+   * leaked past the callback must never be mistaken for the *next*
+   * transaction on the same connection.
    */
-  readonly #txContext = new AsyncLocalStorage<true>();
+  readonly #txContext = new AsyncLocalStorage<number>();
+  /** Id of the transaction that currently owns the connection, if any. */
+  #activeTxId: number | null = null;
+  #txSeq = 0;
+  /** True once close() has been requested (or the worker died). */
+  #closed = false;
   /**
    * Worker liveness. Once the worker has errored or exited, every future
    * `#send` fails fast instead of posting a message that would never be
@@ -175,6 +209,8 @@ export class AsyncSqlo<const B extends BaseColumns = {}> implements AsyncExecuto
   #tail: Promise<void> = Promise.resolve();
   readonly #fkEnabled: boolean;
   readonly #baseColumns: B;
+  readonly #onLog: ((entry: LogEntry) => void) | undefined;
+  readonly #logLevel: LogLevel;
 
   /**
    * @param path Database file path (or `':memory:'`) opened inside the worker.
@@ -191,12 +227,36 @@ export class AsyncSqlo<const B extends BaseColumns = {}> implements AsyncExecuto
     // Align the foreign-key default with the sync Sqlo (#60): enforcement is
     // ON by default. Pass the resolved flag to the worker's DatabaseSync and
     // remember it here for the define() warning.
+    if (options?.journalMode !== undefined && !isSqliteJournalMode(options.journalMode)) {
+      throw new Error(
+        `Invalid journalMode: "${String(options.journalMode)}". ` +
+        'Expected one of: DELETE, TRUNCATE, PERSIST, MEMORY, WAL, OFF.',
+      );
+    }
+    const busyTimeout = options?.busyTimeout ?? 5000;
+    if (!Number.isInteger(busyTimeout) || busyTimeout < 0) {
+      throw new Error(`Invalid busyTimeout: ${String(options?.busyTimeout)}. Expected an integer >= 0.`);
+    }
+    const statementCache = options?.statementCache ?? 128;
+    if (!Number.isInteger(statementCache) || statementCache < 0) {
+      throw new Error(
+        `Invalid statementCache: ${String(options?.statementCache)}. Expected an integer >= 0.`
+      );
+    }
+
     const fkEnabled = options?.enableForeignKeyConstraints !== false;
     this.#fkEnabled = fkEnabled;
     this.#baseColumns = options?.baseColumns ?? ({} as B);
-    // baseColumns are a main-thread concern — strip them so they never reach
-    // the worker's DatabaseSync options.
-    const { baseColumns: _baseColumns, ...forwarded } = options ?? {};
+    this.#onLog = options?.onLog;
+    this.#logLevel = options?.logLevel ?? 'warn';
+    // baseColumns and the log callback are main-thread concerns — strip them
+    // (a function cannot be structured-cloned to the worker).
+    const {
+      baseColumns: _baseColumns,
+      onLog: _onLog,
+      logLevel: _logLevel,
+      ...forwarded
+    } = options ?? {};
     // busyTimeout defaults to 5000ms for parity with the sync Sqlo; an
     // explicit value (including 0) wins. Resolve the default BEFORE the spread
     // so an explicit `busyTimeout: undefined` can't punch through and leave
@@ -204,8 +264,11 @@ export class AsyncSqlo<const B extends BaseColumns = {}> implements AsyncExecuto
     // would apply 5000ms.
     const workerOptions = {
       ...forwarded,
-      busyTimeout: options?.busyTimeout ?? 5000,
+      busyTimeout,
+      statementCache,
       enableForeignKeyConstraints: fkEnabled,
+      logging: this.#onLog !== undefined,
+      logLevel: this.#logLevel,
     };
 
     const workerPath = resolve(__dirname, 'async-worker.js');
@@ -213,22 +276,27 @@ export class AsyncSqlo<const B extends BaseColumns = {}> implements AsyncExecuto
       workerData: { path, options: workerOptions },
     });
 
-    this.#worker.on('message', (msg: WorkerResponse) => {
-      const pending = this.#pending.get(msg.id);
+    this.#worker.on('message', (msg: WorkerIncoming) => {
+      if ('type' in msg && msg.type === 'log') {
+        this.#emitLog(msg.entry);
+        return;
+      }
+      const response = msg as WorkerResponse;
+      const pending = this.#pending.get(response.id);
       if (!pending) return;
-      this.#pending.delete(msg.id);
+      this.#pending.delete(response.id);
 
-      if (msg.ok) {
-        pending.resolve(msg.data);
+      if (response.ok) {
+        pending.resolve(response.data);
       } else {
         // Rebuild the SQLite error carrying errcode/errstr so the main thread
         // can classify it with isBusyError / isConstraintError — postMessage
         // would otherwise strip the extended result codes.
-        const err = new Error(msg.error?.message ?? 'Unknown worker error') as Error & SqliteErrorLike;
-        err.name = msg.error?.name ?? 'Error';
-        if (msg.error?.stack) err.stack = msg.error.stack;
-        if (typeof msg.error?.errcode === 'number') err.errcode = msg.error.errcode;
-        if (typeof msg.error?.errstr === 'string') err.errstr = msg.error.errstr;
+        const err = new Error(response.error?.message ?? 'Unknown worker error') as Error & SqliteErrorLike;
+        err.name = response.error?.name ?? 'Error';
+        if (response.error?.stack) err.stack = response.error.stack;
+        if (typeof response.error?.errcode === 'number') err.errcode = response.error.errcode;
+        if (typeof response.error?.errstr === 'string') err.errstr = response.error.errstr;
         pending.reject(err);
       }
     });
@@ -265,6 +333,35 @@ export class AsyncSqlo<const B extends BaseColumns = {}> implements AsyncExecuto
     }
   }
 
+  /** A user handler must never break the connection. */
+  #emitLog(entry: LogEntry): void {
+    const onLog = this.#onLog;
+    if (onLog === undefined) return;
+    try {
+      onLog(entry);
+    } catch {
+      // deliberate: logging is observational
+    }
+  }
+
+  /** Main-thread events (define / migrate) — worker events arrive via RPC. */
+  #logLocal(
+    event: LogEvent,
+    message: string,
+    fields?: { detail?: string; level?: LogLevel },
+  ): void {
+    if (this.#onLog === undefined) return;
+    const level = fields?.level ?? 'info';
+    if (!shouldLog(level, this.#logLevel)) return;
+    this.#emitLog({
+      level,
+      event,
+      message,
+      timestamp: Date.now(),
+      ...(fields?.detail !== undefined ? { detail: fields.detail } : {}),
+    });
+  }
+
   // ---- Dispatch lane ----
 
   #enqueue<T>(task: () => Promise<T>): Promise<T> {
@@ -290,15 +387,20 @@ export class AsyncSqlo<const B extends BaseColumns = {}> implements AsyncExecuto
    * awaits it.
    */
   #dispatch<T>(op: WorkerRequest['op'], sql: string, params: unknown[] = []): Promise<T> {
-    // Only operations issued from within the transaction callback's async
-    // context join the open transaction. Anything else — e.g. another
-    // concurrent request sharing this connection — is queued on the FIFO lane,
-    // so it can never be silently rolled back or committed with someone
-    // else's work. See #transactionOnce for where the context is established.
-    if (this.#txDepth > 0 && this.#txContext.getStore() === true) {
+    // Only operations issued from within the *current* transaction callback's
+    // async context join the open transaction. Anything else — e.g. another
+    // concurrent request sharing this connection — is queued on the FIFO
+    // lane, so it can never be silently rolled back or committed with
+    // someone else's work. See #transactionOnce for where the id is stored.
+    if (this.#inTransactionContext()) {
       return this.#send<T>(op, sql, params);
     }
     return this.#enqueue(() => this.#send<T>(op, sql, params));
+  }
+
+  /** Is the caller running inside the transaction that owns the connection? */
+  #inTransactionContext(): boolean {
+    return this.#activeTxId !== null && this.#txContext.getStore() === this.#activeTxId;
   }
 
   #send<T>(op: WorkerRequest['op'], sql: string, params: unknown[] = []): Promise<T> {
@@ -310,7 +412,14 @@ export class AsyncSqlo<const B extends BaseColumns = {}> implements AsyncExecuto
     return new Promise<T>((resolve, reject) => {
       const id = this.#nextId++;
       this.#pending.set(id, { resolve: resolve as (v: unknown) => void, reject });
-      this.#worker.postMessage({ id, op, sql, params });
+      try {
+        this.#worker.postMessage({ id, op, sql, params });
+      } catch (err) {
+        // Unclonable parameters (e.g. a function) throw synchronously; without
+        // this cleanup the pending entry would leak forever.
+        this.#pending.delete(id);
+        reject(err as Error);
+      }
     });
   }
 
@@ -410,6 +519,9 @@ export class AsyncSqlo<const B extends BaseColumns = {}> implements AsyncExecuto
       PatchOf<WithBaseColumns<S, B>>
     >(this, merged);
     this.#models.push(model);
+    this.#logLocal('schema', `define model for "${merged.name}"`, {
+      detail: `${Object.keys(merged.columns).length} columns, ${merged.indexes?.length ?? 0} indexes`,
+    });
     return model;
   }
 
@@ -464,19 +576,22 @@ export class AsyncSqlo<const B extends BaseColumns = {}> implements AsyncExecuto
     fn: (tx: AsyncTransaction) => Promise<T>,
     options?: { retry?: number },
   ): Promise<T> {
-    let attempt = 0;
+    // A call from *inside* this transaction's async context is a genuine
+    // nested transaction: run it directly (the worker turns it into a
+    // SAVEPOINT). Enqueueing would deadlock — the lane is held by the outer
+    // transaction, which is awaiting this very call.
+    if (this.#inTransactionContext()) {
+      return this.#transactionOnce(fn);
+    }
+
+    // Any other flow — including a concurrent request that happens to share
+    // this connection while a transaction is open — must wait for the lane.
+    // Previously it joined the open transaction as a savepoint, so its writes
+    // were committed or rolled back with somebody else's work.
     const maxRetries = options?.retry ?? 0;
+    let attempt = 0;
     for (;;) {
       try {
-        // Nested call (a db.transaction inside an active transaction, e.g. via
-        // migrate()): run it directly — the worker turns it into a SAVEPOINT.
-        // Enqueueing it would deadlock: the lane is blocked by the outer
-        // transaction, which is awaiting this very call.
-        if (this.#txDepth > 0) {
-          return await this.#transactionOnce(fn);
-        }
-        // Enqueue the whole transaction as one indivisible block so it can
-        // never be interleaved with concurrent operations or transactions.
         return await this.#enqueue(() => this.#transactionOnce(fn));
       } catch (err) {
         if (!isBusyError(err) || attempt >= maxRetries) throw err;
@@ -493,16 +608,21 @@ export class AsyncSqlo<const B extends BaseColumns = {}> implements AsyncExecuto
     fn: (tx: AsyncTransaction) => Promise<T>,
     immediate = false,
   ): Promise<T> {
+    const isTop = this.#txDepth === 0;
     await this.#send(immediate ? 'txBeginImmediate' : 'txBegin', '');
+    if (isTop) {
+      this.#activeTxId = ++this.#txSeq;
+    }
     this.#txDepth++;
     const tx = this.#makeTransaction();
     let commitStarted = false;
+    const txId = this.#activeTxId!;
 
     try {
       // `AsyncLocalStorage` scopes every awaited continuation of the callback
-      // to this transaction, so db-bound operations issued here join it while
-      // unrelated concurrent flows are queued (see #dispatch).
-      const result = await this.#txContext.run(true, () => fn(tx));
+      // to this transaction *id*, so db-bound operations issued here join it
+      // while unrelated concurrent flows are queued (see #dispatch).
+      const result = await this.#txContext.run(txId, () => fn(tx));
       commitStarted = true;
       await this.#send('txCommit', '');
       return result;
@@ -519,6 +639,9 @@ export class AsyncSqlo<const B extends BaseColumns = {}> implements AsyncExecuto
       throw err;
     } finally {
       this.#txDepth--;
+      if (isTop) {
+        this.#activeTxId = null;
+      }
     }
   }
 
@@ -566,11 +689,75 @@ export class AsyncSqlo<const B extends BaseColumns = {}> implements AsyncExecuto
    */
   async migrate(migrations: MigrationDef[], options?: MigrateOptions): Promise<MigrationDef[]> {
     const schema = options?.schema ?? 'main';
-    await this.exec(ensureMigrationTableSql(schema));
+    // A duplicate name would be recorded once and silently skip afterwards.
+    const seen = new Set<string>();
+    for (const m of migrations) {
+      if (typeof m.name !== 'string' || m.name.length === 0) {
+        throw new Error('Every migration must have a non-empty name.');
+      }
+      if (seen.has(m.name)) {
+        throw new Error(`Duplicate migration name: "${m.name}".`);
+      }
+      seen.add(m.name);
+    }
 
-    const rows = await this.all<{ name: string; applied_at: string }>(getAppliedMigrationsSql(schema));
+    // Migration spans several statements and opens its own transaction, so it
+    // must own the connection for its whole duration. Without the lane it
+    // would send txBegin into whatever transaction another flow currently
+    // holds, turning the migration into a savepoint of somebody else's work.
+    const run = () => this.#migrate(migrations, schema);
+    const applied = this.#inTransactionContext() ? await run() : await this.#enqueue(run);
+    this.#logLocal(
+      'migrate',
+      applied.length > 0 ? `applied ${applied.length} migration(s)` : 'no pending migrations',
+      { detail: `schema "${schema}"` },
+    );
+    return applied;
+  }
+
+  async #migrate(migrations: MigrationDef[], schema: string): Promise<MigrationDef[]> {
+    await this.#send('exec', ensureMigrationTableSql(schema));
+    const tableColumns = await this.#send<Array<{ name: string }>>(
+      'all',
+      migrationTableInfoSql(schema),
+    );
+    if (!tableColumns.some((column) => column.name === 'checksum')) {
+      try {
+        await this.#send('exec', ensureMigrationChecksumColumnSql(schema));
+      } catch (err) {
+        // A concurrent migrator may have added it in the meantime.
+        if (!/duplicate column name/i.test((err as Error).message)) throw err;
+      }
+    }
+
+    const rows = await this.#send<Array<{ name: string; applied_at: string }>>(
+      'all',
+      getAppliedMigrationsSql(schema),
+    );
     const applied = new Map<string, string>();
     for (const row of rows) applied.set(row.name, row.applied_at);
+
+    const checksumRows = await this.#send<Array<{ name: string; checksum: string | null }>>(
+      'all',
+      getAppliedChecksumsSql(schema),
+    );
+    const storedChecksums = new Map<string, string | null>();
+    for (const row of checksumRows) storedChecksums.set(row.name, row.checksum);
+
+    for (const m of migrations) {
+      if (!applied.has(m.name)) continue;
+      const current = migrationChecksum(m);
+      const stored = storedChecksums.get(m.name);
+      if (stored === null || stored === undefined) {
+        await this.#send('run', backfillChecksumSql(schema), [current, m.name]);
+      } else if (stored !== current) {
+        throw new Error(
+          `Migration "${m.name}" changed after it was applied (checksum mismatch). ` +
+          'Applied migrations must stay immutable.',
+        );
+      }
+    }
+
     const pending = computePending(migrations, applied);
 
     const freshlyApplied: MigrationDef[] = [];
@@ -580,16 +767,17 @@ export class AsyncSqlo<const B extends BaseColumns = {}> implements AsyncExecuto
         // BEGIN IMMEDIATE serializes concurrent migrators on the write lock;
         // re-checking inside the transaction closes the race window.
         await this.#transactionOnce(async (tx) => {
-          const rows = await tx.all<{ name: string }>(getAppliedMigrationsSql(schema));
-          if (rows.some((r) => r.name === m.name)) {
+          const inside = await tx.all<{ name: string }>(getAppliedMigrationsSql(schema));
+          if (inside.some((r) => r.name === m.name)) {
             alreadyApplied = true;
             return;
           }
           await this.#applyMigration(tx, m, schema);
         }, true);
       } catch (err) {
+        const scope = this.#txDepth === 0 ? 'DB has been rolled back' : 'rolled back to savepoint';
         throw new Error(
-          `Migration "${m.name}" failed. DB has been rolled back.`,
+          `Migration "${m.name}" failed. ${scope}.`,
           { cause: err },
         );
       }
@@ -608,7 +796,7 @@ export class AsyncSqlo<const B extends BaseColumns = {}> implements AsyncExecuto
       await m.up({ exec: async (sql: string) => { await tx.exec(sql); } });
     }
 
-    await tx.run(insertMigrationRecordSql(schema), m.name, ts);
+    await tx.run(insertMigrationRecordSql(schema), m.name, ts, migrationChecksum(m));
   }
 
   /**
@@ -635,6 +823,59 @@ export class AsyncSqlo<const B extends BaseColumns = {}> implements AsyncExecuto
     }));
   }
 
+  // ---- Connection introspection ----
+
+  /** Whether this wrapper can still serve operations. */
+  get isOpen(): boolean {
+    return !this.#closed && !this.#dead;
+  }
+
+  /** The SQLite library version running inside the worker. */
+  async version(): Promise<string> {
+    const row = await this.get<{ v: string }>('SELECT sqlite_version() AS v');
+    return row!.v;
+  }
+
+  /**
+   * Check whether a table exists (optionally `schema.table`). The async
+   * mirror of `Sqlo#tableExists`.
+   */
+  async tableExists(name: string): Promise<boolean> {
+    let schema: string | undefined;
+    let table = name;
+    const dot = name.indexOf('.');
+    if (dot > 0) {
+      schema = name.slice(0, dot);
+      table = name.slice(dot + 1);
+      if (table.includes('.')) {
+        throw new Error(`Invalid table name "${name}": expected "table" or "schema.table".`);
+      }
+    }
+    const sql = schema
+      ? `SELECT 1 FROM ${quoteIdent(schema)}.sqlite_master WHERE type = 'table' AND tbl_name = ?`
+      : 'SELECT 1 FROM sqlite_master WHERE type = \'table\' AND tbl_name = ?';
+    return (await this.get(sql, table)) !== undefined;
+  }
+
+  /** Attach another database file (mirror of `Sqlo#attach`). */
+  async attach(path: string, name: string): Promise<void> {
+    if (name.includes('.')) {
+      throw new Error(`Invalid database name: "${name}". ATTACH requires a plain name without dots.`);
+    }
+    const ident = quoteIdent(name);
+    await this.run(`ATTACH DATABASE ? AS ${ident}`, path);
+  }
+
+  /** Detach a previously attached database (mirror of `Sqlo#detach`). */
+  async detach(name: string): Promise<void> {
+    await this.exec(`DETACH DATABASE ${quoteIdent(name)}`);
+  }
+
+  /** All attached databases with schema name and file path. */
+  databaseList(): Promise<Array<{ name: string; file: string }>> {
+    return this.all<{ name: string; file: string }>('PRAGMA database_list');
+  }
+
   // ---- Backup ----
 
   /**
@@ -645,6 +886,9 @@ export class AsyncSqlo<const B extends BaseColumns = {}> implements AsyncExecuto
    * @param target File path of the backup to create.
    */
   backup(target: string): Promise<void> {
+    if (this.#inTransactionContext()) {
+      throw new Error('backup() cannot run inside a transaction callback — SQLite cannot VACUUM inside a transaction.');
+    }
     return this.#enqueue(() => this.#send('backup', target));
   }
 
@@ -655,6 +899,11 @@ export class AsyncSqlo<const B extends BaseColumns = {}> implements AsyncExecuto
    * operations (including any running transaction) to finish first.
    */
   close(): Promise<void> {
+    if (this.#inTransactionContext()) {
+      throw new Error('close() cannot run inside a transaction callback — finish the transaction first.');
+    }
+    if (this.#closed) return Promise.resolve();
+    this.#closed = true;
     return this.#enqueue(() => this.#send('close', ''));
   }
 

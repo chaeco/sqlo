@@ -36,9 +36,27 @@ const VALID_REF_ACTIONS = new Set([
  */
 const SAFE_COLUMN_TYPE_RE = /^[A-Za-z_][A-Za-z0-9_ ]*(?:\(\s*\d+\s*(?:,\s*\d+\s*)?\))?$/;
 
+/**
+ * Constraint keywords that must never appear inside a type name. SQLite
+ * accepts arbitrary type names (letters and spaces), so `TEXT NOT NULL`
+ * matches the character-level shape — but emitting it verbatim would inject
+ * a constraint (or a second primary key) into the column definition.
+ */
+const FORBIDDEN_TYPE_KEYWORD_RE =
+  /\b(PRIMARY|KEY|NOT|NULL|DEFAULT|UNIQUE|CHECK|REFERENCES|COLLATE|CONSTRAINT|AUTOINCREMENT|GENERATED|AS|WITHOUT|ROWID|STRICT)\b/i;
+
+/** Types SQLite accepts in a STRICT table (case-insensitive). */
+const STRICT_COLUMN_TYPES = new Set(['INT', 'INTEGER', 'REAL', 'TEXT', 'BLOB', 'ANY']);
+
+const PLAIN_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_$]*$/;
+
 /** Runtime guard: is `type` a safe SQLite type name for DDL emission? */
 export function isSafeColumnType(type: unknown): type is string {
-  return typeof type === 'string' && SAFE_COLUMN_TYPE_RE.test(type);
+  return (
+    typeof type === 'string' &&
+    SAFE_COLUMN_TYPE_RE.test(type) &&
+    !FORBIDDEN_TYPE_KEYWORD_RE.test(type)
+  );
 }
 
 export function schemaHasReferences(schema: TableDef): boolean {
@@ -48,6 +66,7 @@ export function schemaHasReferences(schema: TableDef): boolean {
 export function validateSchema(schema: TableDef): { errors: string[]; warnings: string[] } {
   const errors: string[] = [];
   const warnings: string[] = [];
+  let primaryKeyCount = 0;
 
   if (!schema.name) {
     errors.push('Table name is required.');
@@ -65,6 +84,7 @@ export function validateSchema(schema: TableDef): { errors: string[]; warnings: 
 
   for (const name of colNames) {
     const col = schema.columns[name]!;
+    if (col.primaryKey) primaryKeyCount++;
     if (!col.type) {
       errors.push(`Column "${name}" is missing a "type".`);
     } else if (!isSafeColumnType(col.type)) {
@@ -88,6 +108,40 @@ export function validateSchema(schema: TableDef): { errors: string[]; warnings: 
       );
     }
 
+    if (schema.withoutRowId && col.autoIncrement) {
+      errors.push(
+        `Column "${name}": AUTOINCREMENT is not allowed in a WITHOUT ROWID table.`,
+      );
+    }
+
+    if (col.default !== undefined && typeof col.default === 'object' && col.default !== null) {
+      const defaultParams = (col.default as { params?: readonly unknown[] }).params;
+      if (Array.isArray(defaultParams) && defaultParams.length > 0) {
+        errors.push(
+          `Column "${name}": DEFAULT clause cannot contain bound parameters. ` +
+          'Use a plain SQL fragment without params, e.g. sql`(datetime(\'now\'))`.',
+        );
+      }
+    }
+
+    if (schema.strict && typeof col.type === 'string' && isSafeColumnType(col.type)) {
+      if (!STRICT_COLUMN_TYPES.has(col.type.toUpperCase())) {
+        errors.push(
+          `Column "${name}": type "${col.type}" is not allowed in a STRICT table. ` +
+          'STRICT tables only accept INT, INTEGER, REAL, TEXT, BLOB or ANY.',
+        );
+      }
+    }
+
+    if (col.references) {
+      if (!PLAIN_IDENT_RE.test(col.references.table)) {
+        errors.push(`Column "${name}": invalid references.table "${col.references.table}".`);
+      }
+      if (!PLAIN_IDENT_RE.test(col.references.column)) {
+        errors.push(`Column "${name}": invalid references.column "${col.references.column}".`);
+      }
+    }
+
     if (col.references) {
       const ref = col.references;
       if (ref.onDelete && !VALID_REF_ACTIONS.has(ref.onDelete)) {
@@ -105,10 +159,33 @@ export function validateSchema(schema: TableDef): { errors: string[]; warnings: 
     }
   }
 
+  // A composite primary key is legal (and required by most WITHOUT ROWID
+  // tables), but AUTOINCREMENT only works on the single INTEGER PRIMARY KEY.
+  if (primaryKeyCount > 1) {
+    const autoIncrementColumns = colNames.filter((n) => schema.columns[n]!.autoIncrement);
+    if (autoIncrementColumns.length > 0) {
+      errors.push(
+        `Table "${schema.name}": AUTOINCREMENT cannot be combined with a composite primary key ` +
+        `(column "${autoIncrementColumns[0]}").`,
+      );
+    }
+  }
+
+  if (schema.withoutRowId && primaryKeyCount === 0) {
+    errors.push(
+      `Table "${schema.name}": WITHOUT ROWID requires a PRIMARY KEY.`,
+    );
+  }
+
   // Validate indexes
   if (schema.indexes) {
     const idxNames = new Set<string>();
     for (const idx of schema.indexes) {
+      if (!PLAIN_IDENT_RE.test(idx.name)) {
+        errors.push(
+          `Invalid index name: "${idx.name}". Use a plain SQL identifier.`,
+        );
+      }
       if (idxNames.has(idx.name)) {
         errors.push(`Duplicate index name: "${idx.name}".`);
       }

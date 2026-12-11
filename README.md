@@ -12,7 +12,8 @@ the built‑in [`node:sqlite`](https://nodejs.org/api/sqlite.html) module.
 - **SQLite‑only.** No cross‑database abstraction layer, no simulated features
   that SQLite lacks.
 - **Minimal by design.** Schema, model, fluent query builder, type mapping,
-  and SQL‑file migrations. No cache, no pool, no hooks.
+  and SQL‑file migrations. A small, opt‑out prepared‑statement cache; no
+  connection pool, no hooks.
 
 > Requires **Node.js ≥ 22.5.0** (the version where `node:sqlite` shipped).
 
@@ -65,8 +66,10 @@ const users = db.define({
 //   open                            : open the connection at construction (default true; pass false and call db.open() later)
 //   enableForeignKeyConstraints     : enforce FK constraints (default true)
 //   busyTimeout                     : busy timeout ms (default 5000)
+//   statementCache                  : prepared-statement LRU size (default 128; 0 disables)
 //   journalMode                     : 'DELETE'|'TRUNCATE'|'PERSIST'|'MEMORY'|'WAL'|'OFF'
-//                                     e.g. journalMode: 'WAL' — persisted in the db file
+//                                     e.g. journalMode: 'WAL' — persisted in the db file;
+//                                     passing 'DELETE' explicitly reverts a WAL file
 //   readBigInts                     : read INTEGER columns as bigint (default false)
 //   enableDoubleQuotedStringLiterals: passed through to node:sqlite
 //   allowExtension                  : passed through to node:sqlite
@@ -197,20 +200,52 @@ types are inferred automatically:
 
 `BOOLEAN` columns are supported (stored as INTEGER per SQLite type affinity):
 `true` / `false` bind values are normalized to `1` / `0` at the binding
-boundary — inserts, updates and where clauses alike.
+boundary — inserts, updates and where clauses alike. The TypeScript types
+accept `boolean` on writes (`ColumnInputValue`) while rows read back as
+`number`, matching what SQLite stores.
 
 Nullability rules:
 
 - A column **without** `notNull` is `T | null` in rows, optional in inserts,
   and accepts `null` explicitly.
-- An `autoIncrement`/`primaryKey` column is treated as non-nullable and
-  optional in inserts.
+- An `INTEGER PRIMARY KEY` is SQLite's rowid alias, so it is optional in
+  inserts (SQLite assigns the next rowid). Other primary-key types must be
+  supplied; every key column of a `WITHOUT ROWID` table is required there
+  because such tables have no rowid alias.
+
 
 ```ts
 type User = RowOf<typeof usersSchema>;    // { id: number; name: string; ... }
 type NewUser = InsertOf<typeof usersSchema>;
 type UserPatch = PatchOf<typeof usersSchema>;
 ```
+
+### Composite primary keys & WITHOUT ROWID
+
+A table may declare more than one `primaryKey` column. Sqlo emits SQLite's
+table-level `PRIMARY KEY (a, b)` constraint (a column-level `PRIMARY KEY` on
+each column would be rejected by SQLite) and supports `WITHOUT ROWID`
+tables, whose primary key is usually composite:
+
+```ts
+const memberships = db.define({
+  name: 'memberships',
+  withoutRowId: true,
+  columns: {
+    orgId:  { type: 'INTEGER', primaryKey: true },
+    userId: { type: 'INTEGER', primaryKey: true },
+    role:   { type: 'TEXT' },
+  },
+});
+memberships.sync();
+```
+
+`findById()` requires a single-column key; on a composite-key table it throws
+and points you at `findOne({ orgId, userId })` instead of silently matching
+only the first key column. `STRICT` and `WITHOUT ROWID` can be combined
+(`WITHOUT ROWID, STRICT`). `AUTOINCREMENT` is not allowed in a
+`WITHOUT ROWID` table — it depends on the rowid — and is rejected at
+`define()` time.
 
 ### Comments are documentation-only
 
@@ -345,9 +380,23 @@ users.query().groupBy('age').having({ age: { gte: 30 } }).all();
 users.query().orderBy('age', 'DESC').limit(10).offset(20).all();
 users.query().distinct().select('age').all();
 
+// Projections and GROUP BY accept fragments too (aliases / aggregates).
+users.query()
+  .select(sql`COUNT(*) AS "n"`, sql`status`)
+  .groupBy(sql`status`)
+  .all();
+
+// OFFSET alone is legal: it compiles to `LIMIT -1 OFFSET ?`.
+users.query().offset(20).all();
+
 // Inspect the compiled SQL + params for debugging.
 const { sql, params } = users.query().where({ age: { gte: 18 } }).toSql();
 ```
+
+`count()` respects the builder's `limit()` / `offset()` (it counts the rows
+the query would return). A ``sql`...` `` fragment passed to `where()` / `orWhere()`
+is parenthesized when it contains a top-level `AND` / `OR`, so its own
+precedence never leaks into the surrounding conditions.
 
 ## Safe SQL composition
 
@@ -390,19 +439,32 @@ import { Sqlo, reflectTableSchema, schemaDiff, type TableDef } from '@chaeco/sql
 
 const db = new Sqlo({ path: './app.db' });
 
-// The schema your code expects.
+// The schema your code expects (email is the new column).
 const desired: TableDef = {
   name: 'users',
-  columns: { id: { type: 'INTEGER', primaryKey: true }, age: { type: 'INTEGER' } },
+  columns: {
+    id: { type: 'INTEGER', primaryKey: true },
+    age: { type: 'INTEGER' },
+    email: { type: 'TEXT' },
+  },
 };
 
-// What the database actually has right now.
+// What the database actually has right now (the old schema).
 const actual = reflectTableSchema(db, 'users');
 
 const diff = schemaDiff(actual, desired);
 // diff.addedColumns  → ['email']
 // diff.statements    → ['ALTER TABLE "users" ADD COLUMN "email" TEXT;']
 ```
+
+What reflection can see is exactly what SQLite exposes: columns, type names,
+nullability, defaults, primary keys, indexes, `STRICT` / `WITHOUT ROWID`, and
+foreign keys (`PRAGMA foreign_key_list`). Column-level `CHECK` and `COLLATE`
+are **not** visible through PRAGMA — a reflected schema will report those as
+differences when diffed against the code schema. Keep them in your schema
+files / migrations.
+Expression defaults (`CURRENT_TIMESTAMP`, `(datetime('now'))`, ...) are
+returned as fragments so they round-trip without a false change.
 
 Or compare two schema objects directly:
 
@@ -493,8 +555,13 @@ Migration behavior:
   migration and throws — earlier ones stay applied.
 - The runner tracks applied migrations by name in the internal
   `_sqlo_migrations` table, so re-running `migrate()` is a no-op.
+- Applied migrations are checksum‑verified. Editing a migration that already
+  ran throws a checksum‑mismatch error instead of silently keeping the old
+  schema. Rows written before checksums existed are backfilled on the next
+  `migrate()` call.
 - SQL files are treated as up‑only. For `up`/`down` pairs, use a `.js`/`.cjs`
-  file that default-exports a `MigrationDef`, or pass definitions inline:
+  file that default‑exports a `MigrationDef`, or pass definitions inline.
+  `migrate()` executes `up` only — `down` is metadata for your own tooling:
 
 ```ts
 db.migrate([
@@ -574,11 +641,24 @@ await db.migrate(migrations, { schema: 'main' });
 The callback receives an explicit `tx` handle: every operation through it
 runs inside the transaction and cannot be interleaved with other work. Use
 `tx.model(...)` for a type-safe copy of a model bound to the transaction —
-the recommended way to run model operations in a transaction. While a
-transaction is open, `db`-level operations (including awaited calls on
-`db.define()`d models) join the open transaction — connection semantics,
-matching the sync `Sqlo`. Nested transactions use
+the recommended way to run model operations in a transaction. Awaiting a
+`db`-level operation (including a model call) from *inside* the transaction
+callback joins the open transaction — connection semantics, matching the
+sync `Sqlo`. A **concurrent** request that shares the connection does
+**not** join it: it is queued until the transaction finishes, so two requests
+can never commit or roll back each other's writes. Nested transactions use
 `tx.transaction(async (inner) => { ... })` (SAVEPOINTs).
+
+Connection introspection mirrors the sync class: `isOpen`, `version()`,
+`tableExists()`, `attach()` / `detach()`, and `databaseList()`. `close()` and
+`backup()` throw when called from inside a transaction callback (SQLite
+cannot VACUUM inside a transaction, and closing would orphan the callback).
+
+`AsyncSqloOptions` accepts the same `onLog` / `logLevel` window as `Sqlo`:
+query, transaction and connection events are emitted inside the worker and
+forwarded to the main thread; `define` / `migrate` events are emitted
+main-side. The callback runs on the main thread, so it can safely do
+application-side logging.
 
 > **Honest disclaimer:** SQLite underneath is still synchronous and
 > single-writer. `AsyncSqlo` only avoids event‑loop blocking — it does **not**
@@ -655,6 +735,15 @@ usual multi-writer setup) is unaffected.
 Guidance: use one `Sqlo` connection per process. If you need concurrency or a
 non-blocking caller, use `AsyncSqlo` — its worker thread plus non-blocking
 backoff keep the event loop free.
+
+### Prepared statements and the cache
+
+SQL compilation is a large share of a small query's cost. Every `Sqlo`
+connection keeps an LRU cache of prepared statements keyed by SQL (default
+`128` entries; `statementCache: 0` disables it, `db.clearStatementCache()`
+drops it). SQLite transparently re‑prepares a cached statement after DDL, so
+`exec('ALTER TABLE ...')` does not require manual invalidation. The async
+worker keeps its own cache with the same option.
 
 ### Batching large inserts
 
@@ -831,7 +920,10 @@ pool.closeAll();       // close every open user database
 
 Security: `userId` is validated against `^[A-Za-z0-9][A-Za-z0-9._-]*$` to
 prevent path traversal, and the file name must never contain path
-separators. You can customize the file naming with a `fileName` option.
+separators. You can customize the file naming with a `fileName` option —
+two users mapping to the same file is rejected, so a naming mistake cannot
+merge tenants into one database. `options.path` is ignored: `MultiSqlo`
+always derives the path from `dir` + `fileName`.
 
 Connections are cached per user and bounded by `maxOpen` (default `100`):
 once the cap is reached, the least-recently-used user's connection is
@@ -847,11 +939,11 @@ eviction.
 
 | Class | Description |
 |-------|-------------|
-| `Sqlo` | The core ORM — a thin synchronous wrapper over `node:sqlite`'s `DatabaseSync`. |
+| `Sqlo` | The core ORM — a thin synchronous wrapper over `node:sqlite`'s `DatabaseSync`, with a prepared-statement cache (`clearStatementCache()`). |
 | `Model<Row, Insert, Patch>` | Typed CRUD bound to one table schema, returned by `db.define()`. |
 | `QueryBuilder<Row>` | Fluent SELECT builder, returned by `model.query()`. |
 | `MultiSqlo` | Per-user database manager for multi-tenant isolation. |
-| `AsyncSqlo` | Optional worker-thread wrapper that avoids event-loop blocking (full ORM surface mirrored as async classes). |
+| `AsyncSqlo` | Optional worker-thread wrapper that avoids event-loop blocking (full ORM surface mirrored as async classes, plus `version()` / `tableExists()` / `attach()` / `databaseList()`). |
 | `AsyncModel<Row, Insert, Patch>` | Async CRUD mirror of `Model`, created via `AsyncSqlo#define()`. |
 | `AsyncQueryBuilder<Row>` | Fluent async SELECT builder, returned by `AsyncModel#query()` — chaining is sync, terminal calls are one RPC each. |
 | `SQLITE` | Named SQLite result codes (e.g. `SQLITE.BUSY`, `SQLITE.CONSTRAINT`) for error handling with `isBusyError` / `isConstraintError`. |
@@ -876,7 +968,7 @@ eviction.
 
 `SqloOptions`, `MigrateOptions`, `MultiSqloOptions`, `SchemaDiff`, `TableDef`,
 `ColumnDef`, `IndexDef`, `RefAction`, `SqliteType`, `RowOf`, `InsertOf`,
-`PatchOf`, `WhereExpr`, `WhereValue`, `WhereOps`, `OrderDir`, `SqlFragment`, `Ident`, `MigrationDef`, `MigrationStatus`, `SqlOptions`, `AsyncExecutor`, `AsyncTransaction`, `TypeToJs`, `ColumnValue`.
+`PatchOf`, `WhereExpr`, `WhereValue`, `WhereOps`, `OrderDir`, `SqlFragment`, `Ident`, `MigrationDef`, `MigrationStatus`, `SqlOptions`, `AsyncExecutor`, `AsyncTransaction`, `TypeToJs`, `ColumnValue`, `ColumnInputValue`.
 
 ## Design principles
 
@@ -887,8 +979,8 @@ eviction.
 3. **Parameter binding by default.** Every generated query binds its
    parameters; SQL injection via the ORM is not a code path.
 4. **SQLite‑only.** No cross‑database abstraction, no simulated features.
-5. **Small scope.** Schema, model, query builder, type mapping, migrations.
-   That's it.
+5. **Small scope.** Schema, model, query builder, type mapping, migrations,
+   and one small statement cache. No pool, no hooks, no magic.
 
 ### Explicit non‑goals
 
@@ -897,6 +989,29 @@ eviction.
 - ❌ Simulated cross‑process locks
 - ❌ Forced asynchrony
 - ❌ Third‑party native packages as a default
+
+### Known limitations
+
+- **Reflection is PRAGMA‑shaped.** Foreign keys (table/column/actions) now
+  come from `PRAGMA foreign_key_list`; column‑level `CHECK` and `COLLATE`
+  still cannot be read back, so a reflected schema reports those as
+  differences. Expression defaults are fragments, not strings.
+- **`readBigInts: true` is a runtime setting.** Rows carry `bigint` values
+  but the generated types still say `number`; there is no per‑connection
+  type parameter for it yet.
+- **Insert resolves the row with a second statement.** `INSERT ... RETURNING`
+  returns pre‑AFTER‑trigger values, so Sqlo keeps `INSERT` + `SELECT` to
+  return the committed row (the statement cache makes the extra execution the
+  only remaining cost).
+- **Migrations are up‑only.** `down` is not executed. Applied migrations are
+  checksum‑verified (editing one throws); rows written before checksums
+  existed are backfilled once on the next `migrate()`.
+- **No query timeout or cancellation.** SQLite executes synchronously inside
+  the worker; a long statement keeps its promise pending. Race it with your
+  own timeout if the caller needs one.
+- **The statement cache is bounded by entry count, not bytes.** A workload
+  that generates unbounded distinct SQL strings should lower
+  `statementCache` or disable it.
 
 ## Development
 

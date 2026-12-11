@@ -9,9 +9,9 @@
  * indexes are missing and generate a migration.
  */
 
-import { quoteIdent } from '../query/sql';
+import { quoteIdent, raw } from '../query/sql';
 import type { Executor } from '../query/query-builder';
-import type { ColumnDef, IndexDef, TableDef } from './types';
+import type { ColumnDef, IndexDef, RefAction, TableDef } from './types';
 
 interface PRAGMA_TableInfo {
   cid: number;
@@ -34,6 +34,17 @@ interface PRAGMA_IndexInfo {
   seqno: number;
   cid: number;
   name: string | null;
+}
+
+interface PRAGMA_ForeignKey {
+  id: number;
+  seq: number;
+  table: string;
+  from: string;
+  to: string | null;
+  on_update: string;
+  on_delete: string;
+  match: string;
 }
 
 /**
@@ -74,11 +85,12 @@ function reflectRaw(exec: Executor, table: string): TableDef<Record<string, Colu
   // sqlite_master lives in each attached schema.
   const master = `${schemaIdent}.sqlite_master`;
 
-  // Does the table exist?
-  const existing = exec.prepare(
-    `SELECT name FROM ${master} WHERE type = ? AND name = ?`,
-  ).get('table', name) as { name: string } | undefined;
-  if (!existing) {
+  // One lookup serves existence, AUTOINCREMENT detection, and table options:
+  // the CREATE TABLE SQL is the only reliable source for all three.
+  const sqlRow = exec.prepare(
+    `SELECT sql FROM ${master} WHERE type = ? AND name = ?`,
+  ).get('table', name) as { sql: string } | undefined;
+  if (!sqlRow) {
     throw new Error(`Table "${table}" does not exist.`);
   }
 
@@ -93,12 +105,36 @@ function reflectRaw(exec: Executor, table: string): TableDef<Record<string, Colu
     if (col.notnull === 1) def.notNull = true;
     if (col.dflt_value !== null) def.default = parseDefaultLiteral(col.dflt_value);
     columns[col.name] = def;
+    columns[col.name] = def;
   }
 
-  // AUTOINCREMENT is not reported by PRAGMA table_info. When the column
-  // is INTEGER PRIMARY KEY AND the table appears in sqlite_sequence, the
-  // table was created with AUTOINCREMENT.
-  const hasAutoincrement = isAutoincrementTable(exec, schema, name);
+  // Foreign keys are not in table_info, but foreign_key_list exposes them
+  // (target table/column + ON DELETE / ON UPDATE actions). NO ACTION is the
+  // default and is omitted so it compares equal to an absent option.
+  const fkRows = exec
+    .prepare(`PRAGMA ${schemaIdent}.foreign_key_list(${tableIdent})`)
+    .all() as unknown as PRAGMA_ForeignKey[];
+  for (const fk of fkRows) {
+    const column = columns[fk.from];
+    // ColumnDef carries a single reference; SQLite permits several on one
+    // column, which no single TableDef can represent. Keep the first.
+    if (column === undefined || column.references !== undefined || fk.to === null) continue;
+    const onDelete = refAction(fk.on_delete);
+    const onUpdate = refAction(fk.on_update);
+    column.references = {
+      table: fk.table,
+      column: fk.to,
+      ...(onDelete !== undefined ? { onDelete } : {}),
+      ...(onUpdate !== undefined ? { onUpdate } : {}),
+    };
+  }
+
+  // AUTOINCREMENT is not reported by PRAGMA table_info. Keyword detection
+  // runs on a copy with string literals and quoted identifiers stripped, so
+  // DEFAULT 'AUTOINCREMENT' or a column named "AUTOINCREMENT" cannot produce
+  // a false positive.
+  const strippedSql = sqlRow.sql ? stripQuoted(sqlRow.sql) : '';
+  const hasAutoincrement = /\bAUTOINCREMENT\b/i.test(strippedSql);
 
   // ---- Indexes (exclude implicit indexes SQLite manages internally) ----
   const idxRows = exec.prepare(`PRAGMA ${schemaIdent}.index_list(${tableIdent})`).all() as unknown as PRAGMA_IndexList[];
@@ -146,19 +182,10 @@ function reflectRaw(exec: Executor, table: string): TableDef<Record<string, Colu
   }
 
   // ---- Table options from the CREATE TABLE SQL ----
-  // Keyword detection runs on a copy with string literals and quoted
-  // identifiers stripped, so text like CHECK (x <> 'STRICT') or a column
-  // named "STRICT" cannot produce a false positive.
-  let strict = false;
-  let withoutRowId = false;
-  const sqlRow = exec.prepare(
-    `SELECT sql FROM ${master} WHERE type = ? AND name = ?`,
-  ).get('table', name) as { sql: string } | undefined;
-  if (sqlRow?.sql) {
-    const stripped = stripQuoted(sqlRow.sql);
-    strict = /\bSTRICT\b/i.test(stripped);
-    withoutRowId = /\bWITHOUT\s+ROWID\b/i.test(stripped);
-  }
+  // Detection uses the same quote-stripped SQL as AUTOINCREMENT: text like
+  // CHECK (x <> 'STRICT') cannot produce a false positive.
+  const strict = /\bSTRICT\b/i.test(strippedSql);
+  const withoutRowId = /\bWITHOUT\s+ROWID\b/i.test(strippedSql);
 
   return {
     name: table,
@@ -169,37 +196,40 @@ function reflectRaw(exec: Executor, table: string): TableDef<Record<string, Colu
   };
 }
 
-/**
- * Detect whether a table was created with AUTOINCREMENT. SQLite keeps a
- * `sqlite_sequence` table only for AUTOINCREMENT tables that have had rows
- * inserted; a table with no rows yet won't appear there. We instead check
- * the CREATE TABLE SQL for the AUTOINCREMENT keyword, which is reliable.
- */
-function isAutoincrementTable(exec: Executor, schema: string, table: string): boolean {
-  const row = exec.prepare(
-    `SELECT sql FROM ${quoteIdent(schema)}.sqlite_master WHERE type = ? AND name = ?`,
-  ).get('table', table) as { sql: string } | undefined;
-  // Strip string literals / quoted identifiers first: a DEFAULT 'AUTOINCREMENT'
-  // or a column named "AUTOINCREMENT" must not count as the keyword.
-  return /\bAUTOINCREMENT\b/i.test(row?.sql ? stripQuoted(row.sql) : '');
+/** NO ACTION is SQLite's default and is not part of a TableDef. */
+function refAction(value: string): RefAction | undefined {
+  return value === '' || value.toUpperCase() === 'NO ACTION' ? undefined : (value as RefAction);
 }
 
 /**
- * Replace single-quoted string literals and double-quoted identifiers with
- * empty placeholders, so keyword scans only see real SQL keywords.
+ * Replace quoted string literals and identifiers with empty placeholders, so
+ * keyword scans only see real SQL keywords.
  */
 function stripQuoted(sql: string): string {
-  return sql.replace(/'(?:[^']|'')*'/g, "''").replace(/"(?:[^"]|"")*"/g, '""');
+  // Quoted text first, then comments: a comment such as `/* STRICT */` or
+  // `-- AUTOINCREMENT` must not drive table-option detection.
+  return sql
+    .replace(/'(?:[^']|'')*'/g, "''")
+    .replace(/"(?:[^"]|"")*"/g, '""')
+    .replace(/`(?:[^`]|``)*`/g, '``')
+    .replace(/\[(?:[^\]]|\]\])*\]/g, '[]')
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/--[^\n]*/g, ' ');
 }
 
 /**
  * Best-effort conversion of a SQLite default-value literal into a JS value.
  * SQLite reports defaults as strings (e.g. "0", "'draft'", "CURRENT_TIMESTAMP").
- * Numeric literals become numbers, quoted strings become strings, everything
- * else (expressions, keywords) is kept as-is.
+ * Numeric literals become numbers, quoted strings become strings, NULL becomes
+ * null, and anything else is returned as a parameterless SqlFragment so the
+ * reflected schema round-trips through `tableDDL()` / `schemaDiff()` exactly
+ * like the original `sql\`...\`` default.
  */
-function parseDefaultLiteral(raw: string): unknown {
-  const s = raw.trim();
+function parseDefaultLiteral(text: string): unknown {
+  const s = text.trim();
+  if (/^null$/i.test(s)) return null;
+  if (/^true$/i.test(s)) return 1;
+  if (/^false$/i.test(s)) return 0;
   // Number (incl. scientific notation and bare-fraction forms like .5)
   if (/^[+-]?(\d+(\.\d+)?|\.\d+)([eE][+-]?\d+)?$/.test(s)) {
     return Number(s);
@@ -209,5 +239,5 @@ function parseDefaultLiteral(raw: string): unknown {
     return s.slice(1, -1).replace(/''/g, "'");
   }
   // Everything else (expressions, CURRENT_TIMESTAMP, function calls...)
-  return s;
+  return raw(s);
 }
