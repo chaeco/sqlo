@@ -154,6 +154,7 @@ Orientation for a coding agent working in the `@chaeco/sqlo` repository: a synch
 | `npm run bench` | Local micro-benchmarks; not part of CI. |
 | `npm run docs:llms` | Regenerate `llms-full.txt` from the fixed file list in `scripts/build-llms.mjs`. |
 | `npm run docs:llms:check` | Exit 1 when `llms-full.txt` is stale (same as `node scripts/build-llms.mjs --check`). |
+| `npm run docs:readme` | Validate `README.md` and `README.zh-CN.md` against the shared five-package README template: section order, fixed table headers, API heading shape, EN/ZH parity. |
 | `node -e "..."` / a scratch `.mjs` file | Drive the built library directly: `import { Sqlo } from './dist/index.js'`. |
 
 ## Conventions

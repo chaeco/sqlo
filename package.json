@@ -34,6 +34,7 @@
     "lint": "eslint .",
     "docs:llms": "node scripts/build-llms.mjs",
     "docs:llms:check": "node scripts/build-llms.mjs --check",
+    "docs:readme": "node scripts/check-readme.mjs",
     "prepublishOnly": "npm run build"
   },
   "devDependencies": {

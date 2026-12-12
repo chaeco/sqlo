@@ -43,6 +43,9 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
+      - name: Check README contract
+        run: npm run docs:readme
+
       - name: Test
         run: npm test
 
