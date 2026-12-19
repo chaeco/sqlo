@@ -1,6 +1,6 @@
 {
   "name": "@chaeco/sqlo",
-  "version": "0.8.2",
+  "version": "0.9.0",
   "description": "Lightweight, SQLite-only ORM built on Node.js built-in node:sqlite. Zero native dependencies.",
   "type": "module",
   "main": "./dist/index.js",
@@ -23,10 +23,10 @@
     "registry": "https://registry.npmjs.org/"
   },
   "engines": {
-    "node": ">=22.5.0"
+    "node": "^22.18.0 || >=24.4.0"
   },
   "scripts": {
-    "build": "node scripts/clean.mjs dist && rollup -c rollup.config.mjs && node scripts/clean.mjs dist/.cache && tsc -p tsconfig.test.json && node scripts/clean.mjs dist/src && node scripts/rewrite-tests.mjs",
+    "build": "node scripts/clean.mjs dist && rollup -c rollup.config.mjs && node scripts/clean.mjs dist/.cache && tsc -p tsconfig.test.json && node scripts/clean.mjs dist/src && node scripts/rewrite-tests.mjs && node scripts/check-sourcemaps.mjs",
     "test": "npm run build && node --test \"dist/test/**/*.test.js\"",
     "test:coverage": "node --test --experimental-test-coverage --test-coverage-lines=99 --test-coverage-branches=94 --test-coverage-functions=98 \"dist/test/**/*.test.js\"",
     "bench": "node scripts/bench.mjs",

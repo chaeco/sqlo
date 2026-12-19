@@ -7,7 +7,8 @@
       "ES2023"
     ],
     "declaration": false,
-    "sourceMap": false,
+    "sourceMap": true,
+    "inlineSources": true,
     "strict": true,
     "exactOptionalPropertyTypes": true,
     "noUncheckedIndexedAccess": true,

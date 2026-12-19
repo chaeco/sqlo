@@ -186,10 +186,11 @@ export function validateSchema(schema: TableDef): { errors: string[]; warnings: 
           `Invalid index name: "${idx.name}". Use a plain SQL identifier.`,
         );
       }
-      if (idxNames.has(idx.name)) {
+      const key = idx.name.toLowerCase();
+      if (idxNames.has(key)) {
         errors.push(`Duplicate index name: "${idx.name}".`);
       }
-      idxNames.add(idx.name);
+      idxNames.add(key);
       if (idx.columns.length === 0) {
         errors.push(`Index "${idx.name}" has no columns.`);
       }
@@ -218,4 +219,30 @@ export function validateSchema(schema: TableDef): { errors: string[]; warnings: 
   }
 
   return { errors, warnings };
+}
+
+/**
+ * SQLite silently skips CREATE INDEX IF NOT EXISTS when another table in
+ * the schema already owns the name. Check every declaration before changing
+ * the connection's registry: failed definitions must not reserve any names.
+ * Validated identifiers are ASCII, so folding case matches SQLite here.
+ */
+export function registerIndexes(schema: TableDef, owners: Map<string, string>): void {
+  if (!schema.indexes?.length) return;
+  const dot = schema.name.indexOf('.');
+  const namespace = dot < 0 ? 'main' : schema.name.slice(0, dot);
+  const table = schema.name.slice(dot + 1).toLowerCase();
+  const keys = schema.indexes.map(({ name }) => {
+    const key = `${namespace}.${name}`.toLowerCase();
+    const owner = owners.get(key);
+    if (owner !== undefined && owner.slice(owner.indexOf('.') + 1).toLowerCase() !== table) {
+      throw new Error(
+        `Index name "${name}" is already used by table "${owner}" in schema ` +
+        `"${namespace}". SQLite index names are per-schema — reusing one ` +
+        'would silently skip creating the second index.',
+      );
+    }
+    return key;
+  });
+  for (const key of keys) owners.set(key, schema.name);
 }

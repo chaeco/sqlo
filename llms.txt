@@ -7,12 +7,12 @@
 | Field | Value |
 |---|---|
 | Package | `@chaeco/sqlo` (ESM, `"type": "module"`) |
-| Version | 0.8.2 (pre-1.0) |
-| Runtime | Node.js >= 22.5.0 (`node:sqlite`); CI runs Node 22 and 24 |
+| Version | 0.9.0 (pre-1.0) |
+| Runtime | Node 22.x from 22.18.0, or Node 24.4.0 and later; CI exercises both minimums against the built package |
 | Database | SQLite only, through Node's built-in `node:sqlite` (`DatabaseSync`) |
 | Runtime dependencies | none; no postinstall step, no native compilation |
 | Module builds | ESM only: `dist/index.js` + `dist/index.d.ts`; no CommonJS build |
-| Execution model | every database call is synchronous and blocks the calling thread |
+| Execution model | `Sqlo` runs synchronously; `AsyncSqlo` executes SQL on a worker and rejects overlapping sibling savepoints |
 | License | MIT |
 
 ## Minimal example
@@ -41,10 +41,10 @@ db.close();
 |---|---|
 | [README.md](./README.md) | Full contract: Install, Quick start, API, Behavior, Errors, Compatibility |
 | [README.zh-CN.md](./README.zh-CN.md) | Chinese translation of README.md, same information |
-| [AGENTS.md](./AGENTS.md) | Source map, commands, conventions, gotchas for coding agents |
+| [AGENTS.md](./AGENTS.md) | Contribution rules and required checks |
 | [examples/basic/README.md](./examples/basic/README.md) | Runnable example covering migrations, CRUD, joins, ATTACH, MultiSqlo |
 | [CHANGELOG.md](./CHANGELOG.md) | Version history, newest first |
-| [llms-full.txt](./llms-full.txt) | All of the above documentation in one file |
+| [llms-full.txt](./llms-full.txt) | Generated bundle of this index, contribution rules, both READMEs and the basic example (changelog is separate) |
 | [dist/index.d.ts](./dist/index.d.ts) | Authoritative TypeScript declarations for every export |
 
 ## API
@@ -106,12 +106,13 @@ Types:
 | Constraint | Detail |
 |---|---|
 | SQLite only | No other database engines; no abstraction over SQL dialects. |
-| Node.js >= 22.5.0 | Requires the `node:sqlite` built-in. Node marks it experimental; enable the flag on releases that still gate it (`--experimental-sqlite`). |
+| Node.js 22.18+ (22.x), or 24.4+ | Requires native SQLite connection state, constraint settings and integer options. Node 23 and 24.0–24.3 are unsupported. |
 | Synchronous API | `Sqlo` blocks the calling thread for every statement. Use `AsyncSqlo` to keep the event loop free — it does not make SQLite concurrent. |
 | Single writer | SQLite allows one writer at a time; concurrent writers surface as SQLITE_BUSY. `busyTimeout` defaults to 5000 ms; `db.transaction(fn, { retry })` retries with exponential backoff. |
 | One connection per process | Two `Sqlo` connections in one process that contend for the write lock can starve each other, because both waits run on the same thread. |
 | Explicit DDL | Tables are created only by `model.sync()`, `db.syncAll()` or `db.migrate()`. Nothing is created or altered implicitly. |
 | Migrations are up-only | `db.migrate()` runs `up` and never `down`; applied migrations are checksum-frozen. |
 | ESM only | No CommonJS entry point. `import` from `@chaeco/sqlo`. |
-| No pooling, no hooks | The only cache is the per-connection prepared-statement LRU (`statementCache`, default 128 entries). |
+| Connection reuse | `MultiSqlo` keeps a bounded LRU of tenant connections. Each connection has its own statement LRU (`statementCache`, default 128 entries). |
+| Index names | Sync and async definitions reject case-insensitive collisions across tables within a schema. For attached databases, `CREATE INDEX` qualifies the index, not the table. |
 | Type names are emitted verbatim | Column types are restricted to a safe character set; SQLite type affinity applies for non-standard names, which raise a `SQLO_SCHEMA_WARNING`. |

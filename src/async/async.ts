@@ -27,9 +27,9 @@ import { dirname, resolve } from 'node:path';
 import type { AsyncExecutor, AsyncTransaction } from './async-model';
 import { AsyncModel } from './async-model';
 import type { TableDef, RowOf, InsertOf, PatchOf, MigrationDef, MigrationStatus, BaseColumns, WithBaseColumns } from '../schema/types';
-import { isSqliteJournalMode, type SqliteJournalMode } from '../core/sqlo';
+import { assertSqliteRuntime, isSqliteJournalMode, type SqliteJournalMode } from '../core/sqlo';
 import { quoteIdent } from '../query/sql';
-import { validateSchema, schemaHasReferences } from '../schema/validate';
+import { registerIndexes, validateSchema, schemaHasReferences } from '../schema/validate';
 import {
   ensureMigrationTableSql,
   migrationTableExistsSql,
@@ -91,6 +91,12 @@ interface WorkerLogMessage {
 }
 
 type WorkerIncoming = WorkerResponse | WorkerLogMessage;
+
+/** Each SQLite savepoint has a distinct callback lifetime and at most one active child. */
+interface TransactionScope {
+  active: boolean;
+  child?: Promise<void>;
+}
 
 // ---------------------------------------------------------------------------
 // AsyncSqlo
@@ -169,28 +175,15 @@ export interface AsyncSqloOptions<B extends BaseColumns = BaseColumns> {
 export class AsyncSqlo<const B extends BaseColumns = {}> implements AsyncExecutor {
   readonly #worker: Worker;
   readonly #pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
-  /** Every model defined on this connection (see the sync `Sqlo`). */
+  /** Index declarations must be checked before any DDL reaches the worker. */
+  readonly #indexOwners = new Map<string, string>();
   readonly #models: Array<{ sync(): Promise<void> }> = [];
   #nextId = 1;
-  /**
-   * Active transaction nesting depth on this connection. While > 0, ordinary
-   * db-level operations join the open transaction (connection semantics —
-   * the same mental model as the sync `Sqlo`), instead of being queued behind
-   * it on the FIFO lane, where an awaited call would deadlock the transaction.
-   */
+  /** Used for migration diagnostics; scope identity is independent of the worker's stack depth. */
   #txDepth = 0;
-  /**
-   * Async context of the currently running transaction callback. The stored
-   * value is the transaction's unique id (not a boolean): a continuation
-   * leaked past the callback must never be mistaken for the *next*
-   * transaction on the same connection.
-   */
-  readonly #txContext = new AsyncLocalStorage<number>();
-  /** Id of the transaction that currently owns the connection, if any. */
-  #activeTxId: number | null = null;
-  #txSeq = 0;
-  /** True once close() has been requested (or the worker died). */
-  #closed = false;
+  readonly #txContext = new AsyncLocalStorage<TransactionScope>();
+  /** Every close caller must wait for the same queued shutdown, including failures. */
+  #closePromise: Promise<void> | undefined;
   /**
    * Worker liveness. Once the worker has errored or exited, every future
    * `#send` fails fast instead of posting a message that would never be
@@ -224,6 +217,7 @@ export class AsyncSqlo<const B extends BaseColumns = {}> implements AsyncExecuto
    *   `define()` schema — they are never sent to the worker.
    */
   constructor(path: string, options?: AsyncSqloOptions<B>) {
+    assertSqliteRuntime();
     // Align the foreign-key default with the sync Sqlo (#60): enforcement is
     // ON by default. Pass the resolved flag to the worker's DatabaseSync and
     // remember it here for the define() warning.
@@ -317,12 +311,11 @@ export class AsyncSqlo<const B extends BaseColumns = {}> implements AsyncExecuto
           ? new Error(`AsyncSqlo worker exited unexpectedly (code ${code}). Create a new AsyncSqlo instance.`)
           : new Error('AsyncSqlo worker has exited. Create a new AsyncSqlo instance to continue.'),
       );
-      if (code !== 0) {
-        for (const [, p] of this.#pending) {
-          p.reject(this.#deadError!);
-        }
-        this.#pending.clear();
+      // Even a clean exit cannot answer messages still pending at this point.
+      for (const [, p] of this.#pending) {
+        p.reject(this.#deadError!);
       }
+      this.#pending.clear();
     });
   }
 
@@ -365,6 +358,7 @@ export class AsyncSqlo<const B extends BaseColumns = {}> implements AsyncExecuto
   // ---- Dispatch lane ----
 
   #enqueue<T>(task: () => Promise<T>): Promise<T> {
+    if (this.#closePromise) return Promise.reject(new Error('AsyncSqlo connection is closing or closed.'));
     const run = this.#tail.then(task);
     // Keep the chain alive even when a task rejects.
     this.#tail = run.then(
@@ -391,16 +385,36 @@ export class AsyncSqlo<const B extends BaseColumns = {}> implements AsyncExecuto
     // async context join the open transaction. Anything else — e.g. another
     // concurrent request sharing this connection — is queued on the FIFO
     // lane, so it can never be silently rolled back or committed with
-    // someone else's work. See #transactionOnce for where the id is stored.
-    if (this.#inTransactionContext()) {
-      return this.#send<T>(op, sql, params);
-    }
+    // someone else's work. Retained async continuations keep their expired scope.
+    const scope = this.#txContext.getStore();
+    if (scope) return this.#dispatchInScope<T>(scope, op, sql, params);
     return this.#enqueue(() => this.#send<T>(op, sql, params));
   }
 
-  /** Is the caller running inside the transaction that owns the connection? */
-  #inTransactionContext(): boolean {
-    return this.#activeTxId !== null && this.#txContext.getStore() === this.#activeTxId;
+  #assertScope(scope: TransactionScope): void {
+    if (!scope.active) {
+      throw new Error('AsyncSqlo transaction scope has ended. Use a new transaction or a database-bound model.');
+    }
+    if (scope.child) {
+      throw new Error('AsyncSqlo nested scope is active. Use its handle inside the callback and await it before continuing in the outer scope.');
+    }
+  }
+
+  async #dispatchInScope<T>(
+    scope: TransactionScope, op: WorkerRequest['op'], sql: string, params: unknown[] = [],
+  ): Promise<T> {
+    this.#assertScope(scope);
+    return this.#send<T>(op, sql, params);
+  }
+
+  /** SQLite has one LIFO savepoint stack, so sibling scopes cannot overlap. */
+  async #withChild<T>(scope: TransactionScope, run: () => Promise<T>): Promise<T> {
+    this.#assertScope(scope);
+    const result = run().finally(() => { delete scope.child; });
+    // The outer scope must not commit or roll back until this child unwinds.
+    // Keep a non-rejecting lifetime promise separate from the child's result.
+    scope.child = result.then(() => undefined, () => undefined);
+    return result;
   }
 
   #send<T>(op: WorkerRequest['op'], sql: string, params: unknown[] = []): Promise<T> {
@@ -513,6 +527,8 @@ export class AsyncSqlo<const B extends BaseColumns = {}> implements AsyncExecuto
       );
     }
 
+    registerIndexes(merged, this.#indexOwners);
+
     const model = new AsyncModel<
       RowOf<WithBaseColumns<S, B>>,
       InsertOf<WithBaseColumns<S, B>>,
@@ -562,7 +578,9 @@ export class AsyncSqlo<const B extends BaseColumns = {}> implements AsyncExecuto
    * Nested transactions are available on the handle:
    * `tx.transaction(async (inner) => { ... })` — and a nested
    * `db.transaction(...)` call works as well — they use SAVEPOINT / RELEASE
-   * in the worker and share the outer transaction's fate.
+   * in the worker and share the outer transaction's fate. Await each nested
+   * callback before using the enclosing scope again; concurrent siblings and
+   * expired transaction handles are rejected.
    *
    * Production concurrency: SQLite is single-writer, so concurrent writers can
    * hit `SQLITE_BUSY`. Pass `{ retry: n }` to automatically re-run the whole
@@ -580,9 +598,8 @@ export class AsyncSqlo<const B extends BaseColumns = {}> implements AsyncExecuto
     // nested transaction: run it directly (the worker turns it into a
     // SAVEPOINT). Enqueueing would deadlock — the lane is held by the outer
     // transaction, which is awaiting this very call.
-    if (this.#inTransactionContext()) {
-      return this.#transactionOnce(fn);
-    }
+    const scope = this.#txContext.getStore();
+    if (scope) return this.#withChild(scope, () => this.#transactionOnce(fn));
 
     // Any other flow — including a concurrent request that happens to share
     // this connection while a transaction is open — must wait for the lane.
@@ -608,25 +625,24 @@ export class AsyncSqlo<const B extends BaseColumns = {}> implements AsyncExecuto
     fn: (tx: AsyncTransaction) => Promise<T>,
     immediate = false,
   ): Promise<T> {
-    const isTop = this.#txDepth === 0;
     await this.#send(immediate ? 'txBeginImmediate' : 'txBegin', '');
-    if (isTop) {
-      this.#activeTxId = ++this.#txSeq;
-    }
     this.#txDepth++;
-    const tx = this.#makeTransaction();
+    const scope: TransactionScope = { active: true };
+    const tx = this.#makeTransaction(scope);
     let commitStarted = false;
-    const txId = this.#activeTxId!;
 
     try {
-      // `AsyncLocalStorage` scopes every awaited continuation of the callback
-      // to this transaction *id*, so db-bound operations issued here join it
-      // while unrelated concurrent flows are queued (see #dispatch).
-      const result = await this.#txContext.run(txId, () => fn(tx));
+      const result = await this.#txContext.run(scope, () => fn(tx));
+      scope.active = false;
+      if (scope.child) {
+        throw new Error('AsyncSqlo transaction callback ended before its nested scope. Await nested transactions and migrations.');
+      }
       commitStarted = true;
       await this.#send('txCommit', '');
       return result;
     } catch (err) {
+      scope.active = false;
+      if (scope.child) await scope.child;
       // If txCommit itself failed, the worker already unwound the transaction;
       // sending a rollback would only desync its depth.
       if (!commitStarted) {
@@ -639,9 +655,6 @@ export class AsyncSqlo<const B extends BaseColumns = {}> implements AsyncExecuto
       throw err;
     } finally {
       this.#txDepth--;
-      if (isTop) {
-        this.#activeTxId = null;
-      }
     }
   }
 
@@ -652,23 +665,27 @@ export class AsyncSqlo<const B extends BaseColumns = {}> implements AsyncExecuto
    * and inside the open transaction. Nested `tx.transaction(...)` recurse
    * into `#transactionOnce`, which the worker turns into a SAVEPOINT.
    */
-  #makeTransaction(): AsyncTransaction {
+  #makeTransaction(scope: TransactionScope): AsyncTransaction {
     const owner = this;
     const tx: AsyncTransaction = {
-      exec: (sql: string) => owner.#send('exec', sql),
+      exec: (sql: string) => owner.#dispatchInScope(scope, 'exec', sql),
       all: <T extends Record<string, unknown> = Record<string, unknown>>(
         sql: string,
         ...params: unknown[]
-      ) => owner.#send<T[]>('all', sql, params),
+      ) => owner.#dispatchInScope<T[]>(scope, 'all', sql, params),
       get: <T extends Record<string, unknown> = Record<string, unknown>>(
         sql: string,
         ...params: unknown[]
-      ) => owner.#send<T | undefined>('get', sql, params),
-      run: (sql: string, ...params: unknown[]) => owner.#send('run', sql, params),
-      transaction: <T>(fn: (inner: AsyncTransaction) => Promise<T>) => owner.#transactionOnce(fn),
+      ) => owner.#dispatchInScope<T | undefined>(scope, 'get', sql, params),
+      run: (sql: string, ...params: unknown[]) => owner.#dispatchInScope(scope, 'run', sql, params),
+      transaction: <T>(fn: (inner: AsyncTransaction) => Promise<T>) =>
+        owner.#withChild(scope, () => owner.#transactionOnce(fn)),
       model: <Row extends Record<string, unknown>, Insert, Patch>(
         m: AsyncModel<Row, Insert, Patch>,
-      ) => m.withExecutor(tx),
+      ) => {
+        owner.#assertScope(scope);
+        return m.withExecutor(tx);
+      },
     };
     return tx;
   }
@@ -706,7 +723,8 @@ export class AsyncSqlo<const B extends BaseColumns = {}> implements AsyncExecuto
     // would send txBegin into whatever transaction another flow currently
     // holds, turning the migration into a savepoint of somebody else's work.
     const run = () => this.#migrate(migrations, schema);
-    const applied = this.#inTransactionContext() ? await run() : await this.#enqueue(run);
+    const scope = this.#txContext.getStore();
+    const applied = await (scope ? this.#withChild(scope, run) : this.#enqueue(run));
     this.#logLocal(
       'migrate',
       applied.length > 0 ? `applied ${applied.length} migration(s)` : 'no pending migrations',
@@ -827,7 +845,7 @@ export class AsyncSqlo<const B extends BaseColumns = {}> implements AsyncExecuto
 
   /** Whether this wrapper can still serve operations. */
   get isOpen(): boolean {
-    return !this.#closed && !this.#dead;
+    return !this.#closePromise && !this.#dead;
   }
 
   /** The SQLite library version running inside the worker. */
@@ -886,7 +904,7 @@ export class AsyncSqlo<const B extends BaseColumns = {}> implements AsyncExecuto
    * @param target File path of the backup to create.
    */
   backup(target: string): Promise<void> {
-    if (this.#inTransactionContext()) {
+    if (this.#txContext.getStore()) {
       throw new Error('backup() cannot run inside a transaction callback — SQLite cannot VACUUM inside a transaction.');
     }
     return this.#enqueue(() => this.#send('backup', target));
@@ -896,15 +914,14 @@ export class AsyncSqlo<const B extends BaseColumns = {}> implements AsyncExecuto
 
   /**
    * Close the worker and its database connection. Waits for all queued
-   * operations (including any running transaction) to finish first.
+   * operations (including any running transaction) to finish first. Repeated
+   * calls return the same completion promise; new external work is rejected.
    */
   close(): Promise<void> {
-    if (this.#inTransactionContext()) {
+    if (this.#txContext.getStore()) {
       throw new Error('close() cannot run inside a transaction callback — finish the transaction first.');
     }
-    if (this.#closed) return Promise.resolve();
-    this.#closed = true;
-    return this.#enqueue(() => this.#send('close', ''));
+    return this.#closePromise ??= this.#enqueue(() => this.#send('close', ''));
   }
 
   /**

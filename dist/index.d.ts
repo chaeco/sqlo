@@ -1160,7 +1160,9 @@ interface AsyncExecutor {
  * ```
  *
  * Nested transactions are available via `tx.transaction(...)` and use
- * SAVEPOINT / RELEASE in the worker.
+ * SAVEPOINT / RELEASE in the worker. Handles and their bound models are only
+ * usable during their callback. Use the innermost handle while a nested
+ * callback runs, and await siblings sequentially.
  */
 interface AsyncTransaction extends AsyncExecutor {
     /**
@@ -1502,7 +1504,9 @@ declare class AsyncSqlo<const B extends BaseColumns = {}> implements AsyncExecut
      * Nested transactions are available on the handle:
      * `tx.transaction(async (inner) => { ... })` — and a nested
      * `db.transaction(...)` call works as well — they use SAVEPOINT / RELEASE
-     * in the worker and share the outer transaction's fate.
+     * in the worker and share the outer transaction's fate. Await each nested
+     * callback before using the enclosing scope again; concurrent siblings and
+     * expired transaction handles are rejected.
      *
      * Production concurrency: SQLite is single-writer, so concurrent writers can
      * hit `SQLITE_BUSY`. Pass `{ retry: n }` to automatically re-run the whole
@@ -1562,7 +1566,8 @@ declare class AsyncSqlo<const B extends BaseColumns = {}> implements AsyncExecut
     backup(target: string): Promise<void>;
     /**
      * Close the worker and its database connection. Waits for all queued
-     * operations (including any running transaction) to finish first.
+     * operations (including any running transaction) to finish first. Repeated
+     * calls return the same completion promise; new external work is rejected.
      */
     close(): Promise<void>;
     /**

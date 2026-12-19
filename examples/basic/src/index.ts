@@ -13,7 +13,7 @@
 
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import {
   Sqlo,
@@ -203,7 +203,8 @@ console.log('\n内省 tags 实际 vs 代码 schema，差异:', JSON.stringify({
 // 7e. 多数据库 — ATTACH 附加库 + 跨库模型
 // ---------------------------------------------------------------------------
 
-const auditPath = join(mkdtempSync(join(tmpdir(), 'sqlo-ex-')), 'audit.db');
+const exampleDir = mkdtempSync(join(tmpdir(), 'sqlo-ex-'));
+const auditPath = join(exampleDir, 'audit.db');
 
 // journalMode: 文件库可设为 WAL（读写并发更优，持久化到库文件）
 const auditDb = new Sqlo({ path: auditPath, journalMode: 'WAL' });
@@ -222,13 +223,11 @@ auditLogs.insertMany([{ msg: 'user created' }, { msg: 'user deleted' }]);
 console.log('\n跨库表 audit.logs:', auditLogs.all().map((r) => r.msg).join(' / '));
 
 // attach 库的独立迁移历史
-db.migrate([
+const auditMigrations = [
   { name: '001_audit_marker', up: 'CREATE TABLE audit.marker (id INTEGER PRIMARY KEY, note TEXT)' },
-], { schema: 'audit' });
-const auditStatus = db.migrationStatus(
-  [{ name: '001_audit_marker', up: '' }],
-  { schema: 'audit' },
-);
+];
+db.migrate(auditMigrations, { schema: 'audit' });
+const auditStatus = db.migrationStatus(auditMigrations, { schema: 'audit' });
 console.log('audit 库迁移状态:', auditStatus.map((s) => `${s.name}:${s.appliedAt !== null ? '已应用' : '未应用'}`).join(' / '));
 db.detach('audit');
 
@@ -236,7 +235,7 @@ db.detach('audit');
 // 7f. 多用户数据库 — 每用户独立库 + 自动基线迁移（MultiSqlo）
 // ---------------------------------------------------------------------------
 
-const tenantDir = mkdtempSync(join(tmpdir(), 'sqlo-ten-'));
+const tenantDir = join(exampleDir, 'tenants');
 const pool = new MultiSqlo({
   dir: tenantDir,
   migrations: [
@@ -260,19 +259,19 @@ pool.closeAll();
 // 7g. 生产能力 — 错误分类 / 事务重试 / 内省 / 在线备份
 // ---------------------------------------------------------------------------
 
-const prodDb = new Sqlo({ path: join(mkdtempSync(join(tmpdir(), 'sqlo-ex-')), 'prod.db') });
+const prodDb = new Sqlo({ path: join(exampleDir, 'prod.db') });
 prodDb.exec('CREATE TABLE IF NOT EXISTS logs (id INTEGER PRIMARY KEY, msg TEXT)');
 console.log('\nisOpen:', prodDb.isOpen, '| version:', prodDb.version, '| tableExists(logs):', prodDb.tableExists('logs'));
 console.log('databaseList:', JSON.stringify(prodDb.databaseList()));
 
 // 在线备份（VACUUM INTO）
-const backupPath = join(mkdtempSync(join(tmpdir(), 'sqlo-ex-')), 'backup.db');
+const backupPath = join(exampleDir, 'backup.db');
 prodDb.backup(backupPath);
 const bk = new Sqlo({ path: backupPath });
 console.log('backup 可独立打开:', bk.tableExists('logs'));
 bk.close();
 
-// 错误分类 + 事务重试（持锁时自动重试）
+// 先释放锁再开启带重试上限的事务；单线程同步等待无法让同进程的持锁者继续执行。
 const prodHolder = new Sqlo({ path: prodDb.databaseList()[0]!.file });
 prodHolder.raw().exec('BEGIN IMMEDIATE');
 prodHolder.close(); // 关闭会 ROLLBACK，释放锁
@@ -291,4 +290,5 @@ const ver = rawDb.prepare('SELECT sqlite_version() AS v').get() as { v: string }
 console.log('\nSQLite 版本:', ver.v);
 
 db.close();
+rmSync(exampleDir, { recursive: true, force: true });
 console.log('\n✅ 示例运行完成');

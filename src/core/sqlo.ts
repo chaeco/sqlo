@@ -6,7 +6,7 @@ import { DatabaseSync, type DatabaseSync as DatabaseSyncType, type StatementSync
 
 type SQLInputValue = number | bigint | string | Uint8Array | null;
 import type { TableDef, MigrationDef, MigrationStatus, RowOf, InsertOf, PatchOf, BaseColumns, WithBaseColumns } from '../schema/types';
-import { validateSchema, schemaHasReferences } from '../schema/validate';
+import { registerIndexes, validateSchema, schemaHasReferences } from '../schema/validate';
 import { Model } from '../model/model';
 import type { Executor } from '../query/query-builder';
 import { quoteIdent } from '../query/sql';
@@ -55,6 +55,13 @@ export type SqliteJournalMode =
 const JOURNAL_MODES = new Set<SqliteJournalMode>([
   'DELETE', 'TRUNCATE', 'PERSIST', 'MEMORY', 'WAL', 'OFF',
 ]);
+
+/** Older SQLite bindings silently ignored constructor options such as readBigInts. */
+export function assertSqliteRuntime(): void {
+  const [major = 0, minor = 0] = process.versions.node.split('.').map(Number);
+  if (major === 22 && minor >= 18 || major === 24 && minor >= 4 || major > 24) return;
+  throw new Error(`Unsupported Node.js ${process.versions.node}: Sqlo requires Node 22.x from 22.18.0, or 24.4.0 and later.`);
+}
 
 /** Narrow an unknown value to a supported journal mode. */
 export function isSqliteJournalMode(value: unknown): value is SqliteJournalMode {
@@ -178,6 +185,7 @@ export class Sqlo<const B extends BaseColumns = {}> implements Executor {
    * ```
    */
   constructor(options: SqloOptions<B> | string = {}) {
+    assertSqliteRuntime();
     const opts: SqloOptions<B> = typeof options === 'string' ? { path: options } : { ...options };
     const path = opts.path ?? ':memory:';
 
@@ -723,26 +731,7 @@ export class Sqlo<const B extends BaseColumns = {}> implements Executor {
       );
     }
 
-    // SQLite index names live in a schema-wide namespace. Two tables that
-    // declare the same index name would compile to `CREATE INDEX IF NOT
-    // EXISTS` and the second index would silently never be created — a
-    // missing index is invisible until the query plan degrades in production.
-    if (merged.indexes) {
-      const dot = merged.name.indexOf('.');
-      const schemaNamespace = dot > 0 ? merged.name.slice(0, dot) : 'main';
-      for (const index of merged.indexes) {
-        const key = `${schemaNamespace}.${index.name}`;
-        const owner = this.#indexOwners.get(key);
-        if (owner !== undefined && owner !== merged.name) {
-          throw new Error(
-            `Index name "${index.name}" is already used by table "${owner}" in schema ` +
-            `"${schemaNamespace}". SQLite index names are per-schema — reusing one ` +
-            'would silently skip creating the second index.',
-          );
-        }
-        this.#indexOwners.set(key, merged.name);
-      }
-    }
+    registerIndexes(merged, this.#indexOwners);
 
     const model = new Model<
       RowOf<WithBaseColumns<S, B>>,

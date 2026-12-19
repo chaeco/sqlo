@@ -9,12 +9,12 @@
 | Field | Value |
 |---|---|
 | Package | `@chaeco/sqlo` (ESM, `"type": "module"`) |
-| Version | 0.8.2 (pre-1.0) |
-| Runtime | Node.js >= 22.5.0 (`node:sqlite`); CI runs Node 22 and 24 |
+| Version | 0.9.0 (pre-1.0) |
+| Runtime | Node 22.x from 22.18.0, or Node 24.4.0 and later; CI exercises both minimums against the built package |
 | Database | SQLite only, through Node's built-in `node:sqlite` (`DatabaseSync`) |
 | Runtime dependencies | none; no postinstall step, no native compilation |
 | Module builds | ESM only: `dist/index.js` + `dist/index.d.ts`; no CommonJS build |
-| Execution model | every database call is synchronous and blocks the calling thread |
+| Execution model | `Sqlo` runs synchronously; `AsyncSqlo` executes SQL on a worker and rejects overlapping sibling savepoints |
 | License | MIT |
 
 ## Minimal example
@@ -43,10 +43,10 @@ db.close();
 |---|---|
 | [README.md](./README.md) | Full contract: Install, Quick start, API, Behavior, Errors, Compatibility |
 | [README.zh-CN.md](./README.zh-CN.md) | Chinese translation of README.md, same information |
-| [AGENTS.md](./AGENTS.md) | Source map, commands, conventions, gotchas for coding agents |
+| [AGENTS.md](./AGENTS.md) | Contribution rules and required checks |
 | [examples/basic/README.md](./examples/basic/README.md) | Runnable example covering migrations, CRUD, joins, ATTACH, MultiSqlo |
 | [CHANGELOG.md](./CHANGELOG.md) | Version history, newest first |
-| [llms-full.txt](./llms-full.txt) | All of the above documentation in one file |
+| [llms-full.txt](./llms-full.txt) | Generated bundle of this index, contribution rules, both READMEs and the basic example (changelog is separate) |
 | [dist/index.d.ts](./dist/index.d.ts) | Authoritative TypeScript declarations for every export |
 
 ## API
@@ -108,102 +108,46 @@ Types:
 | Constraint | Detail |
 |---|---|
 | SQLite only | No other database engines; no abstraction over SQL dialects. |
-| Node.js >= 22.5.0 | Requires the `node:sqlite` built-in. Node marks it experimental; enable the flag on releases that still gate it (`--experimental-sqlite`). |
+| Node.js 22.18+ (22.x), or 24.4+ | Requires native SQLite connection state, constraint settings and integer options. Node 23 and 24.0–24.3 are unsupported. |
 | Synchronous API | `Sqlo` blocks the calling thread for every statement. Use `AsyncSqlo` to keep the event loop free — it does not make SQLite concurrent. |
 | Single writer | SQLite allows one writer at a time; concurrent writers surface as SQLITE_BUSY. `busyTimeout` defaults to 5000 ms; `db.transaction(fn, { retry })` retries with exponential backoff. |
 | One connection per process | Two `Sqlo` connections in one process that contend for the write lock can starve each other, because both waits run on the same thread. |
 | Explicit DDL | Tables are created only by `model.sync()`, `db.syncAll()` or `db.migrate()`. Nothing is created or altered implicitly. |
 | Migrations are up-only | `db.migrate()` runs `up` and never `down`; applied migrations are checksum-frozen. |
 | ESM only | No CommonJS entry point. `import` from `@chaeco/sqlo`. |
-| No pooling, no hooks | The only cache is the per-connection prepared-statement LRU (`statementCache`, default 128 entries). |
+| Connection reuse | `MultiSqlo` keeps a bounded LRU of tenant connections. Each connection has its own statement LRU (`statementCache`, default 128 entries). |
+| Index names | Sync and async definitions reject case-insensitive collisions across tables within a schema. For attached databases, `CREATE INDEX` qualifies the index, not the table. |
 | Type names are emitted verbatim | Column types are restricted to a safe character set; SQLite type affinity applies for non-standard names, which raise a `SQLO_SCHEMA_WARNING`. |
 
 
 # ===== FILE: AGENTS.md =====
 
-# AGENTS.md
+# Contribution rules for @chaeco/sqlo
 
-Orientation for a coding agent working in the `@chaeco/sqlo` repository: a synchronous, SQLite-only ORM for Node.js built on the built-in `node:sqlite` module, developed in TypeScript, bundled to `dist/` with Rollup.
+## API and implementation
 
-## Path map
+- Keep the package SQLite-only, ESM-only and compatible with the Node 22.x release line from 22.18.0 and Node 24.4.0 or newer. Verify the explicit minimum versions against the built package, including native SQLite constraint and integer behavior.
+- Use strict TypeScript with exact optional property types. Do not expose implicit or explicit any in public signatures.
+- Add public exports explicitly in `src/index.ts`. Separate type-only exports. Use the Node prefix for built-in modules.
+- Match the surrounding two-space indentation, single quotes, semicolons and trailing commas. Explain why non-obvious behavior is necessary rather than restating the code.
+- Bind SQL values and quote identifiers. Normalize booleans at the bind boundary; preserve the numeric read representation.
+- Require a valid, non-empty predicate for filtered updates and deletes. Keep full-table operations explicit.
+- Keep schema changes explicit. Never alter existing tables from model registration or sync. Report changes that require a manual rebuild as warnings.
+- Check index name ownership per schema on both sync and async connections. Reject collisions without reserving names for a failed definition.
+- Keep migrations forward-only and immutable once applied. Validate their checksums before applying pending work.
+- Key prepared statements by exact SQL text. Invalidate after schema changes, attachment changes and migrations. Document manual invalidation after raw DDL.
+- Preserve SQLite error metadata. Throw actionable errors without inventing new error codes. Use the SQLO prefix for process warnings.
+- Avoid competing synchronous writers on one event loop. Retry only busy errors, not locked errors. Preserve worker transaction isolation and bind models to explicit transaction handles. Reject expired scopes and overlapping sibling savepoints; allow properly awaited nested transactions.
+- Close evicted tenant connections in least-recently-used order and avoid reusing closed references.
 
-| Path | Responsibility | Entry points |
-|---|---|---|
-| `src/core/` | Connection lifecycle and cross-cutting runtime: the `Sqlo` class (open/close, PRAGMAs, `all`/`get`/`run`/`exec`, prepared-statement LRU, transactions with retry, `ATTACH`/`DETACH`, `define`/`syncAll`, `migrate`/`migrationStatus`, `backup`), `MultiSqlo` per-tenant pool, SQLite error classification (`isBusyError`, `isConstraintError`, `SQLITE`), opt-in behaviour logging, boolean-to-1/0 bind normalisation. | `sqlo.ts`, `multi-sqlo.ts`, `error.ts`, `logging.ts`, `bind.ts` |
-| `src/model/` | Typed CRUD on one table: `Model` (`sync`, `insert`, `insertMany`, `findById`, `findOne`, `findAll`, `all`, `update`, `delete`, `deleteAll`, `count`, `exists`, `query`) plus the pure insert helpers shared with the async layer (`validateKeys`, `pkColumns`, `buildInsertSql`, `resolveAfterInsertSql`). | `model.ts` |
-| `src/query/` | `QueryBuilder` (SELECT compilation and execution, where/orWhere/join/group/having/order/limit/offset, `toSql`, `buildWhere`, `buildFirstSql`, `buildCountSql`, `buildPluckSql`) and safe SQL composition (`sql` tagged template, `raw`, `quoteIdent`, `quoteTable`, `isFragment`, `isIdent`). | `query-builder.ts`, `sql.ts` |
-| `src/schema/` | Schema DSL types and type inference (`types.ts`), validation (`validate.ts`), DDL generation (`ddl.ts`), diffing and migration text (`diff.ts`), `PRAGMA`-based introspection (`reflect.ts`), JSON table definitions (`json.ts`). | `types.ts`, `ddl.ts`, `diff.ts`, `reflect.ts`, `validate.ts`, `json.ts` |
-| `src/migration/` | Version-table SQL, migration checksum (`sha256(name \0 up \0 down)`), pending computation, and the file loaders `loadMigrationsSync` / `loadMigrations`. | `migration.ts` |
-| `src/async/` | Worker-thread mirror of the ORM: `AsyncSqlo` (RPC dispatch lane, transaction ids via `AsyncLocalStorage`, async retry), `AsyncModel` / `AsyncQueryBuilder` (main-thread SQL compilation, one RPC per terminal call), and `async-worker.ts` (stateful worker owning `DatabaseSync`, its own statement cache and transaction depth). | `async.ts`, `async-model.ts`, `async-worker.ts` |
-| `src/index.ts` | The single public entry point. Every supported export is listed here; adding an export anywhere else does not make it public. | `index.ts` |
-| `test/` | `node:test` suites, compiled by `tsconfig.test.json` into `dist/test/` before running. | — |
-| `examples/basic/` | Runnable example program that consumes the built package through `file:../..`. | `src/index.ts` |
-| `scripts/` | Build/clean/bench helpers plus `build-llms.mjs`, which regenerates `llms-full.txt`. | `build-llms.mjs` |
-| `dist/` | Build output, committed to the repository and published to npm. Never edit by hand. | — |
+## Documentation and verification
 
-## Commands
-
-| Command | Effect |
-|---|---|
-| `npm install` | Install dev dependencies (`node_modules/` is not committed). |
-| `npm run build` | Clean `dist/`, bundle with Rollup, typecheck test sources, rewrite test imports. Required before `npm test`. |
-| `npm test` | `npm run build`, then `node --test "dist/test/**/*.test.js"`. |
-| `npm run test:coverage` | Tests plus the coverage gate: lines 99, branches 94, functions 98. |
-| `npm run typecheck` | `tsc --noEmit -p tsconfig.build.json`. |
-| `npm run lint` | ESLint over the repository. |
-| `npm run bench` | Local micro-benchmarks; not part of CI. |
-| `npm run docs:llms` | Regenerate `llms-full.txt` from the fixed file list in `scripts/build-llms.mjs`. |
-| `npm run docs:llms:check` | Exit 1 when `llms-full.txt` is stale (same as `node scripts/build-llms.mjs --check`). |
-| `npm run docs:readme` | Validate `README.md` and `README.zh-CN.md` against the shared five-package README template: section order, fixed table headers, API heading shape, EN/ZH parity. |
-| `node -e "..."` / a scratch `.mjs` file | Drive the built library directly: `import { Sqlo } from './dist/index.js'`. |
-
-## Conventions
-
-| Area | Rule |
-|---|---|
-| Module system | ESM only (`"type": "module"`). Use `import`/`export`, `node:` prefixes for built-ins. |
-| Language | TypeScript with `strict` and `exactOptionalPropertyTypes`; no `any` in public signatures. |
-| Public surface | Add exports to `src/index.ts` explicitly; type-only exports go in the `export type { ... }` block. |
-| SQL values | Never concatenate values into SQL. Bind through `?`; quote identifiers with `quoteIdent`. |
-| Errors | Throw `Error` with an actionable message and no error codes of our own; SQLite failures surface as `node:sqlite` errors carrying `errcode`/`errstr` and `code: 'ERR_SQLITE_ERROR'`. Warnings use `process.emitWarning(message, { code: 'SQLO_*' })`. |
-| Tests | One `test/<area>.test.ts` per source area; tests import from `../src/...` and run against `dist/`. Behaviour changes need a test in the matching file. |
-| Docs | `README.md` and `README.zh-CN.md` must stay information-equivalent; `llms.txt` and `AGENTS.md` list every public export. |
-| Comments | Explain why a rule exists (a bug it prevents), not what the line does. |
-| Formatting | Match the surrounding file: 2-space indent, single quotes, semicolons, trailing commas. |
-
-## Gotchas
-
-| Gotcha | Why it matters |
-|---|---|
-| `dist/` is generated | It is committed and published. Editing it is reverted by the next `npm run build`. Change `src/` and rebuild. |
-| `npm test` rebuilds first | Running `node --test` directly uses a stale `dist/` and reports stale results. |
-| Node.js >= 22.5.0 is a hard floor | The package imports `node:sqlite`. On releases that still gate that module, `--experimental-sqlite` is required. |
-| Statement-cache correctness | Cached statements are keyed by exact SQL text and invalidated on `CREATE`/`ALTER`/`DROP`/`VACUUM`/`ATTACH`/`DETACH` and after each migration. DDL issued through `raw()`/`db.raw().exec()` is invisible to that detection; call `clearStatementCache()`. |
-| Schema changes are never automatic | `db.define()` only builds a model; `model.sync()` emits `CREATE TABLE IF NOT EXISTS`; existing tables are never altered. Destructive evolution (type change, `NOT NULL` tightening, added `PRIMARY KEY`/`UNIQUE` column, `strict`/`withoutRowId` change, table `CHECK` change) is reported by `schemaDiff()` as a warning and requires a hand-written rebuild migration. |
-| Migrations are immutable once applied | Each applied migration stores a SHA-256 checksum; editing it makes `migrate()` throw. `down` is never executed. |
-| One connection per process | Synchronous waits (`busyTimeout`, transaction retry) block the whole thread; two connections in one process can starve each other's write lock. |
-| SQLite is single-writer | `isBusyError` (errcode 5) means "retry"; SQLITE_LOCKED (errcode 6) is a different condition and is not retried. |
-| `update()` / `delete()` refuse to run without a WHERE | An empty object, an empty operator map or a non-plain object throws instead of degrading to a full-table statement. Bulk work goes through `db.exec()`. |
-| `insert()` costs two statements | The row is resolved by `lastInsertRowid` (or by primary-key columns for `WITHOUT ROWID` tables), not by `INSERT ... RETURNING`. |
-| Boolean binding | `true`/`false` are normalised to `1`/`0` at the binding boundary; rows read back as `number`. |
-| Index names are per-schema | `db.define()` throws when two tables in one schema declare the same index name, because `CREATE INDEX IF NOT EXISTS` would silently skip the second. |
-| Async transactions | The callback gets an explicit `tx` handle; `tx.model(m)` binds a model to it. Concurrent work on the same connection is queued, never merged into the open transaction. |
-| MultiSqlo eviction | At `maxOpen` (default 100) the least-recently-used tenant connection is closed; a held reference then throws `database is not open`. |
-| `files` in `package.json` | Controls what reaches npm: `dist` (minus `dist/test`), `llms.txt`, `llms-full.txt`, `AGENTS.md`. |
-| Documentation stays paired | `README.md`, `README.zh-CN.md`, `llms.txt` and `AGENTS.md` describe the same API surface. After editing any file listed in `scripts/build-llms.mjs`, run `npm run docs:llms`; `npm run docs:llms:check` fails when `llms-full.txt` is stale. |
-| Version and dependencies are release decisions | `version`, `dependencies` and `engines` in `package.json` change only as part of a release, together with a `CHANGELOG.md` entry. |
-
-## Verification checklist
-
-1. `npm run build` — bundle and test compilation succeed.
-2. `npm test` — full suite passes against the rebuilt `dist/`.
-3. `npm run typecheck` — no type errors in `src/`.
-4. `npm run lint` — no lint errors.
-5. `npm run test:coverage` — coverage gates still met (lines 99 / branches 94 / functions 98).
-6. `npm run docs:llms` twice — `llms-full.txt` is byte-identical between runs (`node scripts/build-llms.mjs --check` exits 0).
-7. Every path linked from `llms.txt` exists on disk.
-8. Every export in `dist/index.d.ts` appears in `README.md` and `llms.txt`.
-9. `examples/basic` still builds and runs (`cd examples/basic && npm run start`).
+- Keep both READMEs equivalent. Document every public export in the English README and `llms.txt`; check every linked path.
+- Change versions, dependencies and engine requirements only for a release, with a changelog entry.
+- Never hand-edit generated artifacts. Rebuild `dist/` before testing, include published entry points and exclude compiled tests from the package. Generate `llms-full.txt` twice and verify identical output.
+- Add behavior and regression tests to the corresponding suite in `test/`. Use isolated databases, import source modules in TypeScript and exercise the compiled package.
+- Pass the build, full test suite, type checks, lint, README checks and documentation freshness gate. Maintain at least 99% line, 94% branch and 98% function coverage.
+- Build and run `examples/basic` against the rebuilt package.
 
 
 # ===== FILE: README.md =====
@@ -212,9 +156,35 @@ Orientation for a coding agent working in the `@chaeco/sqlo` repository: a synch
 
 `@chaeco/sqlo` is a synchronous, SQLite-only ORM for Node.js on `node:sqlite`: plain-object schema DSL, typed CRUD models, a fluent query builder, SQL migrations and an optional worker-thread wrapper, zero dependencies.
 
+[简体中文](./README.zh-CN.md) · [Install](#install) · [Quick start](#quick-start) · [API](#api) · [Errors](#errors)
+
+<details open>
+<summary><strong>Architecture · Two execution paths to SQLite</strong></summary>
+
+```mermaid
+flowchart TD
+    App["Application"] --> Sync["Model and QueryBuilder"]
+    App --> Async["AsyncModel and AsyncQueryBuilder"]
+    Sync --> Core["Sqlo"]
+    Async --> Client["AsyncSqlo"]
+    Client -->|RPC| Worker["Worker thread"]
+    Core --> Local["DatabaseSync on the calling thread"]
+    Worker --> Remote["DatabaseSync on the worker"]
+    Pool["MultiSqlo"] -->|One Sqlo per open tenant| Core
+```
+
+Both query builders compile SQL on the calling thread. `Sqlo` runs it there; `AsyncSqlo` delegates execution to a worker that owns a separate `node:sqlite` connection. `MultiSqlo` manages synchronous tenant connections.
+
+</details>
+
 **[English](./README.md) · [简体中文](./README.zh-CN.md) · [CHANGELOG](./CHANGELOG.md) · [llms.txt](./llms.txt) · [AGENTS.md](./AGENTS.md)**
 
 ## Install
+
+<details open>
+<summary>Package, runtime and ESM requirements</summary>
+
+**0.9.0:** Await nested worker transactions one at a time. A transaction handle and its bound models expire when its callback returns. See the [release notes](./CHANGELOG.md).
 
 ```bash
 npm install @chaeco/sqlo
@@ -222,7 +192,7 @@ npm install @chaeco/sqlo
 
 | Requirement | Value | Detail |
 |---|---|---|
-| Node.js | `>= 22.5.0` | The version where `node:sqlite` shipped; declared in `package.json` `engines`. Node marks the module experimental, so on releases that still gate it, start Node with `--experimental-sqlite`. |
+| Node.js | 22.x from 22.18.0, or 24.4.0 and later | Both ranges support native connection state and integer/constraint options. Node 23 and Node 24.0–24.3 are outside the contract; no SQLite flag is required. |
 | Module system | ESM only | `"type": "module"`; `main` and `types` point at `dist/index.js` and `dist/index.d.ts`. No CommonJS build. |
 | Runtime dependencies | none | No postinstall step, no native binary, no compilation. |
 | Database | SQLite | Accessed through `node:sqlite`'s `DatabaseSync`. No other engine is supported. |
@@ -233,7 +203,14 @@ import { Sqlo } from '@chaeco/sqlo';
 const db = new Sqlo({ path: './app.db' }); // or new Sqlo('./app.db'), or { path: ':memory:' }
 ```
 
+</details>
+
 ## Quick start
+
+<details open>
+<summary>Define, sync and query an in-memory table</summary>
+
+Save this as `quick-start.mjs` and run `node quick-start.mjs`. It uses an in-memory database and leaves no database files.
 
 ```ts
 import { Sqlo } from '@chaeco/sqlo';
@@ -269,7 +246,12 @@ db.close();
 | Query | `model.query()` | Fluent SELECT builder; terminal calls are `all`, `first`, `count`, `pluck`. |
 | Close | `db.close()` | Throws when called inside a transaction. |
 
+</details>
+
 ## API
+
+<details>
+<summary>Connection, models, queries and schema tools</summary>
 
 Snippets in this section assume the `db` and `users` values created in [Quick start](#quick-start). Class members use the same contract layout as top-level exports, one level deeper.
 
@@ -292,6 +274,9 @@ Snippets in this section assume the `db` and `users` values created in [Quick st
 | `isBusyError`, `isConstraintError`, `SQLITE` | function / value | SQLite error classification |
 
 ### `new Sqlo(options?) => Sqlo`
+
+<details>
+<summary>Open a connection and configure SQLite</summary>
 
 | Param | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -330,6 +315,9 @@ lazy.close();
 
 #### Connection state
 
+<details>
+<summary>Inspect and manage the connection</summary>
+
 | Member | Type | Behaviour |
 |---|---|---|
 | `db.isOpen` | `boolean` (getter) | Mirrors `DatabaseSync.isOpen`. `false` after `close()` or when constructed with `open: false`. |
@@ -347,7 +335,14 @@ db.clearStatementCache();
 console.log(db.isOpen, db.version, db.statementCacheSize);
 ```
 
+</details>
+
+</details>
+
 ### `db.define(schema) => Model`
+
+<details>
+<summary>Map a table definition to a typed model</summary>
 
 | Param | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -369,6 +364,9 @@ users.sync();
 
 #### Schema DSL: `TableDef`
 
+<details>
+<summary>Table properties and constraints</summary>
+
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `name` | `string` | yes | `"table"` or `"schema.table"` for an attached database. Must match `/^[A-Za-z_][A-Za-z0-9_$]*(\.[A-Za-z_][A-Za-z0-9_$]*)?$/`. |
@@ -381,7 +379,12 @@ users.sync();
 
 Table options are emitted in SQLite's required order, `WITHOUT ROWID, STRICT` (`STRICT WITHOUT ROWID` is a syntax error).
 
+</details>
+
 #### Schema DSL: `ColumnDef`
+
+<details>
+<summary>Column options and defaults</summary>
 
 | Field | Type | Default | Emitted as / effect |
 |---|---|---|---|
@@ -401,7 +404,12 @@ Table options are emitted in SQLite's required order, `WITHOUT ROWID, STRICT` (`
 
 `RefAction` is one of `'CASCADE'`, `'SET NULL'`, `'SET DEFAULT'`, `'RESTRICT'`, `'NO ACTION'`.
 
+</details>
+
 #### Schema DSL: `IndexDef`
+
+<details>
+<summary>Index properties and uniqueness</summary>
 
 | Field | Type | Required | Description |
 |---|---|---|---|
@@ -410,7 +418,12 @@ Table options are emitted in SQLite's required order, `WITHOUT ROWID, STRICT` (`
 | `unique` | `boolean` | no | Emits `CREATE UNIQUE INDEX`. |
 | `where` | `SqlFragment \| string` | no | Partial-index predicate, appended as `WHERE <expr>`; must not carry parameters. |
 
+</details>
+
 #### Column types and JavaScript types
+
+<details>
+<summary>Mapping SQLite values to JS values</summary>
 
 | SQLite type | TypeScript row type | TypeScript input type | Allowed in `STRICT` |
 |---|---|---|---|
@@ -430,7 +443,12 @@ Table options are emitted in SQLite's required order, `WITHOUT ROWID, STRICT` (`
 
 Non-standard names are legal (SQLite applies type affinity) but raise a `SQLO_SCHEMA_WARNING`; they are mapped to `string` in TypeScript because they are not part of the mapped set. `ANY` is accepted inside `STRICT` tables; outside `STRICT` it is not in the mapped set either, so it warns and types as `string`.
 
+</details>
+
 #### Nullability and insert requirements
+
+<details>
+<summary>Which fields can be null or omitted</summary>
 
 | Column shape | Row type | Required on insert |
 |---|---|---|
@@ -463,11 +481,21 @@ type NewPost = InsertOf<typeof postsSchema>; // id and createdAt optional
 type PostPatch = PatchOf<typeof postsSchema>;
 ```
 
+</details>
+
 #### Schemas from JSON
+
+<details>
+<summary>Load a table definition from a file</summary>
 
 `check`, `checks` and a partial index `where` also accept plain SQL strings, so a whole table definition can live in JSON and be loaded with `loadTableDefSync`. JSON cannot express bound-parameter fragments, so constraints there must be string expressions.
 
+</details>
+
 #### Shared base columns
+
+<details>
+<summary>Reuse a common set of columns</summary>
 
 `baseColumns` (on `Sqlo`, `AsyncSqlo` and `MultiSqlo.options`) declares columns once per connection. They are merged into each `define()` schema before validation and DDL generation, with the schema's own columns winning on name collisions, and they participate in `RowOf` / `InsertOf` / `PatchOf` like ordinary columns.
 
@@ -487,7 +515,12 @@ users.sync(); // creates id, created_at, name
 const row = users.insert({ name: 'alice' }); // { id: number; created_at: string; name: string }
 ```
 
+</details>
+
 #### Composite primary keys and `WITHOUT ROWID`
+
+<details>
+<summary>Declare keys spanning multiple columns</summary>
 
 More than one `primaryKey` column compiles to a table-level `PRIMARY KEY (a, b)` constraint; emitting `PRIMARY KEY` on each column would be rejected by SQLite. `WITHOUT ROWID` tables are supported, require a primary key, and are usually composite.
 
@@ -514,18 +547,35 @@ const m = memberships.findOne({ orgId: 1, userId: 2 });
 
 `findById()` accepts a single value and throws on a composite-key table instead of matching only the first key column. `AUTOINCREMENT` is rejected in a `WITHOUT ROWID` table at `define()` time, because it depends on the rowid.
 
+</details>
+
 #### Comments are documentation-only
+
+<details>
+<summary>Where schema comments apply</summary>
 
 | Location | Effect |
 |---|---|
 | `TableDef.comment` | Kept in the schema object; never emitted in DDL; ignored by `schemaDiff`; not returned by `reflectTableSchema`; preserved by `loadTableDefSync`. |
 | `ColumnDef.comment` | Same rules. SQLite has no column-comment syntax, so no round trip through the database exists. |
 
+</details>
+
 #### Foreign keys are enforced by default
+
+<details>
+<summary>How references affect related tables</summary>
 
 `enableForeignKeyConstraints` defaults to `true`, so declared `ON DELETE` / `ON UPDATE` actions fire. Declaring `references` on a connection with enforcement disabled emits one `SQLO_FOREIGN_KEYS_DISABLED` warning at `define()` time, because the actions would silently not run.
 
+</details>
+
+</details>
+
 ### `db.syncAll() => void`
+
+<details>
+<summary>Create missing objects for registered models</summary>
 
 | Param | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -538,7 +588,12 @@ const m = memberships.findOne({ orgId: 1, userId: 2 });
 db.syncAll();
 ```
 
+</details>
+
 ### `db.exec(sql) => void`
+
+<details>
+<summary>Execute SQL without bound parameters</summary>
 
 | Param | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -551,7 +606,12 @@ db.syncAll();
 db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)');
 ```
 
+</details>
+
 ### `db.all(sql, ...params) => Row[]`
+
+<details>
+<summary>Read all matching rows</summary>
 
 | Param | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -565,7 +625,12 @@ db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)');
 const rows = db.all('SELECT * FROM t WHERE id > ?', 10);
 ```
 
+</details>
+
 ### `db.get(sql, ...params) => Row | undefined`
+
+<details>
+<summary>Read one row or return undefined</summary>
 
 | Param | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -579,7 +644,12 @@ const rows = db.all('SELECT * FROM t WHERE id > ?', 10);
 const one = db.get('SELECT * FROM t WHERE id = ?', 1);
 ```
 
+</details>
+
 ### `db.run(sql, ...params) => { changes, lastInsertRowid }`
+
+<details>
+<summary>Write data and inspect change counts</summary>
 
 | Param | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -594,7 +664,12 @@ const info = db.run('INSERT INTO t (name) VALUES (?)', 'alice');
 console.log(info.changes, info.lastInsertRowid);
 ```
 
+</details>
+
 ### `db.prepare(sql) => { all, get, run }`
+
+<details>
+<summary>Reuse a parameterized statement</summary>
 
 | Param | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -608,7 +683,12 @@ const stmt = db.prepare('SELECT * FROM t WHERE name = ?');
 const alice = stmt.get('alice');
 ```
 
+</details>
+
 ### `db.transaction(fn, options?) => T`
+
+<details>
+<summary>Commit, roll back and retry work</summary>
 
 | Param | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -627,7 +707,12 @@ db.transaction(() => {
 
 Retry rules: the backoff is `50 * 2 ** (attempt - 1)` ms (`50`, `100`, `200`, …) implemented with `Atomics.wait`, so it blocks the thread. Only SQLITE_BUSY errors are retried, and only for top-level transactions — a nested savepoint transaction shares the outer transaction's fate and is never retried. `retry: n` allows at most `n` re-runs after the first failure.
 
+</details>
+
 ### `db.migrate(migrations, options?) => MigrationDef[]`
+
+<details>
+<summary>Apply pending migrations explicitly</summary>
 
 | Param | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -647,6 +732,9 @@ const status = db.migrationStatus(loadMigrationsSync('./migrations'));
 
 #### Migration rules
 
+<details>
+<summary>Ordering, checksums and applied history</summary>
+
 | Rule | Detail |
 |---|---|
 | Version table | `_sqlo_migrations` with `name TEXT PRIMARY KEY NOT NULL`, `applied_at TEXT NOT NULL`, `checksum TEXT`, created in the target schema (`"audit"."_sqlo_migrations"` for an attached database). Legacy tables without `checksum` are migrated with `ALTER TABLE ... ADD COLUMN`; a concurrent duplicate-column error is ignored. |
@@ -657,7 +745,12 @@ const status = db.migrationStatus(loadMigrationsSync('./migrations'));
 | JS files | `.js` / `.cjs` may default-export a `MigrationDef` or an array of them (`.mjs` too, through the async loader). |
 | Reading status | `migrationStatus()` is read-only: it never creates the version table. |
 
+</details>
+
 #### Migrating an attached database
+
+<details>
+<summary>Target a specific attached schema</summary>
 
 ```ts
 db.attach('./data/audit.db', 'audit');
@@ -672,7 +765,14 @@ db.migrationStatus(auditMigrations, { schema: 'audit' });
 
 Cross-schema DDL puts the schema prefix on the index name, not on the table: `CREATE INDEX audit.idx ON events (msg)` (SQLite rejects `ON audit.events`).
 
+</details>
+
+</details>
+
 ### `db.migrationStatus(migrations, options?) => MigrationStatus[]`
+
+<details>
+<summary>Inspect pending and applied entries</summary>
 
 | Param | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -686,7 +786,12 @@ Cross-schema DDL puts the schema prefix on the index name, not on the table: `CR
 const status = db.migrationStatus([{ name: '001_init', up: 'SELECT 1' }]);
 ```
 
+</details>
+
 ### `db.attach(path, name) => void`
+
+<details>
+<summary>Open another database on the same connection</summary>
 
 | Param | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -707,7 +812,12 @@ logs.insert({ msg: 'user created' });
 db.detach('audit'); // see the next section
 ```
 
+</details>
+
 ### `db.detach(name) => void`
+
+<details>
+<summary>Release an attached database</summary>
 
 | Param | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -715,7 +825,12 @@ db.detach('audit'); // see the next section
 
 **Returns** `void`. `detach()` clears the prepared-statement cache, because schema names can be reused.
 
+</details>
+
 ### `db.databaseList() => Array<{ name, file }>`
+
+<details>
+<summary>List database names and files</summary>
 
 | Param | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -728,7 +843,12 @@ db.detach('audit'); // see the next section
 db.databaseList(); // [{ name: 'main', file: '' }]
 ```
 
+</details>
+
 ### `db.tableExists(name) => boolean`
+
+<details>
+<summary>Check whether a named table exists</summary>
 
 | Param | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -742,7 +862,12 @@ db.tableExists('users');      // true
 db.tableExists('audit.logs'); // false when the schema is not attached
 ```
 
+</details>
+
 ### `db.backup(target) => void`
+
+<details>
+<summary>Save a database snapshot</summary>
 
 | Param | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -755,7 +880,12 @@ db.tableExists('audit.logs'); // false when the schema is not attached
 db.backup('/backups/app-2026-12-11.db');
 ```
 
+</details>
+
 ### `Model`
+
+<details>
+<summary>Typed reads and writes on one table</summary>
 
 `db.define()` returns this class; it is exported so a custom `Executor` can be used directly. Members:
 
@@ -798,6 +928,9 @@ users.deleteAll();                       // number of rows removed
 
 #### Migration safety on `update()` and `delete()`
 
+<details>
+<summary>Which conditions reject a write</summary>
+
 `update()` and `delete()` refuse to run without a usable `WHERE` clause, so a mistaken condition cannot overwrite or wipe a whole table. Intentional bulk statements go through `db.exec()`. Conditions that cannot be bound safely also throw instead of degrading into a match-all:
 
 | Condition | Result |
@@ -811,7 +944,14 @@ users.deleteAll();                       // number of rows removed
 db.exec("UPDATE users SET age = 0 WHERE email LIKE '%@example.com'"); // explicit bulk update
 ```
 
+</details>
+
+</details>
+
 ### `QueryBuilder`
+
+<details>
+<summary>Compose a SELECT and run terminal operations</summary>
 
 Obtained from `model.query()`; exported for direct use with a custom `Executor`. Chaining is synchronous; terminal methods execute.
 
@@ -858,6 +998,9 @@ const { sql, params } = users.query().where({ age: { gte: 18 } }).toSql();
 ```
 
 #### Where expressions
+
+<details>
+<summary>Filter operators and logical groups</summary>
 
 A condition is either a `sql` fragment or an object mapping column names to values. Column names are quoted as identifiers; every value is bound. Several entries in one object are AND-joined; `orWhere()` starts a new OR-combined group. Groups are joined left to right, and an accumulated group is parenthesised when the operator changes, so the emitted SQL matches the chaining order.
 
@@ -908,7 +1051,12 @@ users.query().where(sql`age = 1 OR age = 2`).where({ name: 'x' });
 // SELECT * FROM "users" WHERE (age = 1 OR age = 2) AND "name" = ?
 ```
 
+</details>
+
 #### Joins
+
+<details>
+<summary>Combine rows from multiple tables</summary>
 
 ```ts
 import { sql } from '@chaeco/sqlo';
@@ -924,7 +1072,12 @@ const rows = posts
 
 The `ON` clause is always a fragment: identifiers stay raw, interpolated values become bound parameters. `rightJoin` and `fullJoin` need a SQLite build that supports `RIGHT` / `FULL OUTER JOIN` (3.39 or newer).
 
+</details>
+
 #### Aggregates, paging and projection
+
+<details>
+<summary>Group results, select columns and limit rows</summary>
 
 ```ts
 users.query().count();                                    // number
@@ -945,7 +1098,14 @@ users.query().select(sql`COUNT(*) AS "n"`, sql`status`).groupBy(sql`status`).all
 
 `count()` therefore counts the rows the same builder would return, including any `limit()` / `offset()`. `pluck()` and `first()` operate on a copy of the builder, so the original stays reusable.
 
+</details>
+
+</details>
+
 ### `MultiSqlo`
+
+<details>
+<summary>Manage one connection per tenant</summary>
 
 One SQLite file and one `Sqlo` connection per tenant.
 
@@ -998,7 +1158,12 @@ pool.closeAll();
 
 When `maxOpen` is reached the least-recently-used connection is closed before a new one opens. A reference you still hold to an evicted connection throws on its next use; call `pool.for(userId)` again.
 
+</details>
+
 ### `AsyncSqlo`
+
+<details>
+<summary>Send database work to a worker thread</summary>
 
 Worker-thread wrapper: types and SQL compilation stay on the main thread, execution crosses to a worker that owns the `DatabaseSync` connection. Every terminal call is one RPC.
 
@@ -1025,7 +1190,7 @@ Worker-thread wrapper: types and SQL compilation stay on the main thread, execut
 | `tableExists` | `(name: string) => Promise<boolean>` | — |
 | `version` | `() => Promise<string>` | Method, not a getter. |
 | `backup` | `(target: string) => Promise<void>` | **Throws** inside a transaction callback. |
-| `close` | `() => Promise<void>` | Waits for queued work, then closes the worker. **Throws** inside a transaction callback. |
+| `close` | `() => Promise<void>` | Waits for existing queued work; repeated calls return the same completion promise and new external work is rejected. **Throws** inside a transaction callback. |
 | `isOpen` | `boolean` (getter) | `false` after `close()`, after `terminate()`, or when the worker died. |
 | `terminate` | `() => void` | Kills the worker immediately; pending and later operations reject. |
 
@@ -1045,6 +1210,9 @@ await db.close();
 
 #### Async transactions
 
+<details>
+<summary>Keep operations on the same transaction handle</summary>
+
 ```ts
 const users = db.define({
   name: 'users',
@@ -1061,14 +1229,21 @@ await db.transaction(async (tx) => {
 
 | Behaviour | Detail |
 |---|---|
-| Handle | The callback receives an `AsyncTransaction`: `exec`, `all`, `get`, `run`, `transaction`, `model`. Operations through the handle always run inside the transaction. |
-| Connection semantics | A `db`-level operation awaited from inside the callback joins the open transaction, identified by an id held in `AsyncLocalStorage`. |
+| Handle | The callback receives an `AsyncTransaction`: `exec`, `all`, `get`, `run`, `transaction`, `model`. The handle and models bound with `tx.model()` expire when their callback ends. |
+| Connection semantics | A `db`-level operation awaited from the callback uses its scope. Detached continuations with an expired scope are rejected. |
 | Concurrency | Work from another flow that shares the connection is queued on a FIFO lane until the transaction finishes, so two requests can never commit or roll back each other's writes. |
 | Nesting | `tx.transaction(async (inner) => …)` compiles to `SAVEPOINT` / `RELEASE` in the worker and shares the outer transaction's fate. |
 | Retry | `retry` re-runs the whole transaction with a real `setTimeout` backoff (`50`, `100`, `200`, … ms) while the dispatch lane stays free. Only SQLITE_BUSY is retried; nested transactions never are. |
 | Limitations | `close()` and `backup()` throw inside a transaction callback. There is no query timeout or cancellation: a long statement keeps its promise pending. |
 
+</details>
+
+</details>
+
 ### `AsyncModel`
+
+<details>
+<summary>Use typed models through asynchronous calls</summary>
 
 `AsyncSqlo#define()` returns this class. Its methods mirror `Model` one-for-one and return `Promise`s:
 
@@ -1100,7 +1275,12 @@ await users.update({ email: 'b@example.com' }, { id: row.id });
 await users.delete({ id: row.id });
 ```
 
+</details>
+
 ### `AsyncQueryBuilder`
+
+<details>
+<summary>Compile locally and execute on the worker</summary>
 
 `AsyncModel#query()` returns this class. Chaining is synchronous and compiles SQL on the main thread; only the terminal calls return promises:
 
@@ -1118,7 +1298,12 @@ const adults = await users.query().where({ email: { notLike: '%@spam.io' } }).or
 const total = await users.query().where({ email: { notLike: '%@spam.io' } }).count();
 ```
 
+</details>
+
 ### `sql`
+
+<details>
+<summary>Compose fragments with bound parameters</summary>
 
 Tagged template that builds a `SqlFragment`: interpolated values become `?` placeholders and are collected into `params`. A `SqlFragment` is spliced with its own text and params; an `Ident` is quoted; anything else is bound. The fragment is frozen.
 
@@ -1141,7 +1326,12 @@ isFragment(frag);                            // true
 
 Every generated statement in `Model` and `QueryBuilder` goes through this machinery: values are always bound, never concatenated.
 
+</details>
+
 ### `sql.ident(name) => Ident`
+
+<details>
+<summary>Mark an interpolated value as an identifier</summary>
 
 | Param | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -1150,7 +1340,12 @@ Every generated statement in `Model` and `QueryBuilder` goes through this machin
 **Returns** `Ident` — frozen; quoted when interpolated into `sql\`...\``.
 **Throws** — `Error('Invalid identifier: "<name>". Must match /…/')`.
 
+</details>
+
 ### `raw(text, params?) => SqlFragment`
+
+<details>
+<summary>Provide a SQL fragment and explicit bindings</summary>
 
 | Param | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -1159,7 +1354,12 @@ Every generated statement in `Model` and `QueryBuilder` goes through this machin
 
 **Returns** `SqlFragment` — `{ text, params }`, frozen; `isFragment()` recognises it.
 
+</details>
+
 ### `quoteIdent(name) => string`
+
+<details>
+<summary>Quote a single identifier</summary>
 
 | Param | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -1168,7 +1368,12 @@ Every generated statement in `Model` and `QueryBuilder` goes through this machin
 **Returns** `string` — splits on `.` and double-quotes each part (`a.b` → `"a"."b"`).
 **Throws** — `Error('Invalid SQL identifier: "<name>". …')` on any other character.
 
+</details>
+
 ### `quoteTable(ref) => string`
+
+<details>
+<summary>Quote a table name with an optional schema</summary>
 
 | Param | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -1176,7 +1381,12 @@ Every generated statement in `Model` and `QueryBuilder` goes through this machin
 
 **Returns** `string` — `"table"` or `"table" AS "alias"`.
 
+</details>
+
 ### `isFragment(v) => boolean`
+
+<details>
+<summary>Recognize a SQL fragment</summary>
 
 | Param | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -1184,7 +1394,12 @@ Every generated statement in `Model` and `QueryBuilder` goes through this machin
 
 **Returns** `boolean` — true for values produced by `sql\`...\`` or `raw()`.
 
+</details>
+
 ### `isIdent(v) => boolean`
+
+<details>
+<summary>Recognize an identifier wrapper</summary>
 
 | Param | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -1192,7 +1407,12 @@ Every generated statement in `Model` and `QueryBuilder` goes through this machin
 
 **Returns** `boolean` — true for values produced by `sql.ident()`.
 
+</details>
+
 ### `tableDDL(schema) => string`
+
+<details>
+<summary>Generate a CREATE TABLE statement</summary>
 
 | Param | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -1217,7 +1437,12 @@ tableDDL({
 // )
 ```
 
+</details>
+
 ### `columnDDL(col, options?) => string`
+
+<details>
+<summary>Generate the definition of a single column</summary>
 
 | Param | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -1234,7 +1459,12 @@ columnDDL({ type: 'TEXT', notNull: true, default: 'draft' });  // TEXT NOT NULL 
 columnDDL({ type: 'INTEGER' }, { omitPrimaryKey: true });      // INTEGER
 ```
 
+</details>
+
 ### `indexDDLs(schema) => string[]`
+
+<details>
+<summary>Generate index creation statements</summary>
 
 | Param | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -1254,7 +1484,12 @@ indexDDLs({
 // ['CREATE UNIQUE INDEX IF NOT EXISTS "idx_users_name" ON "users" ("name" DESC)']
 ```
 
+</details>
+
 ### `schemaDiff(from, to) => SchemaDiff`
+
+<details>
+<summary>Compare two definitions without applying changes</summary>
 
 | Param | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -1295,6 +1530,9 @@ const diff = schemaDiff(actual, desired);
 
 #### Column and table changes SQLite cannot apply in place
 
+<details>
+<summary>Identify changes that need a table rebuild</summary>
+
 | Change | Emitted as |
 |---|---|
 | Added column that is neither `PRIMARY KEY` nor `UNIQUE`, is not `NOT NULL` without a `default`, and has no foreign key with a non-NULL `default` | `ALTER TABLE … ADD COLUMN …;` |
@@ -1311,7 +1549,14 @@ const diff = schemaDiff(actual, desired);
 
 A table rebuild migration means: create a new table with the target definition, `INSERT INTO new SELECT … FROM old`, `DROP TABLE old`, `ALTER TABLE new RENAME TO old`.
 
+</details>
+
+</details>
+
 ### `generateMigrationSql(from, to, header?) => string`
+
+<details>
+<summary>Turn schema differences into a SQL script</summary>
 
 | Param | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -1329,7 +1574,12 @@ const text = generateMigrationSql(actual, desired, '-- 003_add_email.sql');
 // Review it, save it as migrations/003_add_email.sql, then run db.migrate(loadMigrationsSync('./migrations'))
 ```
 
+</details>
+
 ### `reflectTableSchema(exec, table) => TableDef`
+
+<details>
+<summary>Read a table definition from SQLite</summary>
 
 | Param | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -1346,7 +1596,12 @@ const actual = reflectTableSchema(db, 'users');
 const auditLogs = reflectTableSchema(db, 'audit.logs');
 ```
 
+</details>
+
 ### `loadTableDefSync(path) => TableDef`
+
+<details>
+<summary>Read a JSON table definition synchronously</summary>
 
 | Param | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -1375,7 +1630,12 @@ users.sync();
 }
 ```
 
+</details>
+
 ### `loadMigrationsSync(dir) => MigrationDef[]`
+
+<details>
+<summary>Load migration files synchronously</summary>
 
 | Param | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -1390,7 +1650,12 @@ import { loadMigrationsSync } from '@chaeco/sqlo';
 const migrations = loadMigrationsSync('./migrations');
 ```
 
+</details>
+
 ### `loadMigrations(dir) => Promise<MigrationDef[]>`
+
+<details>
+<summary>Load migration files asynchronously</summary>
 
 | Param | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -1407,7 +1672,12 @@ await db.migrate(await loadMigrations('./migrations'));
 await db.close();
 ```
 
+</details>
+
 ### `isBusyError(e) => boolean`
+
+<details>
+<summary>Recognize SQLite contention errors</summary>
 
 | Param | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -1428,7 +1698,12 @@ try {
 }
 ```
 
+</details>
+
 ### `isConstraintError(e) => boolean`
+
+<details>
+<summary>Detect constraint violations</summary>
 
 | Param | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -1449,7 +1724,12 @@ try {
 }
 ```
 
+</details>
+
 ### `SQLITE`
+
+<details>
+<summary>SQLite result codes for error handling</summary>
 
 | Constant | Value | Meaning |
 |---|---|---|
@@ -1469,7 +1749,12 @@ SQLITE.BUSY;       // 5
 SQLITE.CONSTRAINT; // 19
 ```
 
+</details>
+
 ### Types
+
+<details>
+<summary>Exported interfaces and inferred types</summary>
 
 Every exported type. All are type-only exports (`import type { … } from '@chaeco/sqlo'`).
 
@@ -1511,90 +1796,150 @@ Every exported type. All are type-only exports (`import type { … } from '@chae
 
 The `journalMode` option accepts the six literals `'DELETE'`, `'TRUNCATE'`, `'PERSIST'`, `'MEMORY'`, `'WAL'`, `'OFF'`; the `SqliteJournalMode` alias declared in `dist/index.d.ts` is not part of the package's export list, so write the union inline or use a string literal.
 
+</details>
+
+</details>
+
 ## Behavior
+
+<details>
+<summary>Runtime contracts and concurrency</summary>
 
 Semantics that are not obvious from the signatures, grouped by topic and each traced to its implementation.
 
 ### Foreign keys and constraints
 
+<details>
+<summary>Enforcement and warnings</summary>
+
 | Behavior | Actual semantics | Source |
 |---|---|---|
 | Foreign keys enforced by default | `enableForeignKeyConstraints` defaults to `true` and is passed to the `DatabaseSync` constructor, so `ON DELETE` / `ON UPDATE` actions fire. Declaring `references` while enforcement is off emits a `SQLO_FOREIGN_KEYS_DISABLED` warning at `define()` time; nothing else changes. | `src/core/sqlo.ts:709`, `src/core/sqlo.ts:717` |
 
+</details>
+
 ### `WITHOUT ROWID` and composite keys
+
+<details>
+<summary>How rows are identified after inserts</summary>
 
 | Behavior | Actual semantics | Source |
 |---|---|---|
 | `WITHOUT ROWID` constraints | Requires at least one primary-key column (`Error('Table "<t>": WITHOUT ROWID requires a PRIMARY KEY.')`), forbids `AUTOINCREMENT` at validation and again in `columnDDL`/`tableDDL`, and is emitted after the closing parenthesis as `WITHOUT ROWID[, STRICT]`. | `src/schema/validate.ts:174`, `src/schema/ddl.ts:158`, `src/schema/ddl.ts:202` |
 | Composite primary keys | More than one `primaryKey` column suppresses the per-column clause and emits one table-level `PRIMARY KEY ("a", "b")`. `findById()` refuses to guess. | `src/schema/ddl.ts:156`, `src/model/model.ts:243` |
 
+</details>
+
 ### Explicit DDL and schema state
+
+<details>
+<summary>What definition and synchronization actually change</summary>
 
 | Behavior | Actual semantics | Source |
 |---|---|---|
-| Explicit DDL only | `define()` never touches the database. `sync()` / `syncAll()` emit `CREATE TABLE IF NOT EXISTS` + `CREATE INDEX IF NOT EXISTS`; `migrate()` runs the given SQL. No diff is ever applied automatically. | `src/model/model.ts:149`, `src/core/sqlo.ts:768`, `src/schema/diff.ts:4` |
-| Index names are per-schema | `define()` tracks index names per schema and throws when two tables declare the same one, because `CREATE INDEX IF NOT EXISTS` would silently skip the second index. | `src/core/sqlo.ts:730` |
+| Explicit DDL only | `define()` never touches the database. `sync()` / `syncAll()` emit `CREATE TABLE IF NOT EXISTS` + `CREATE INDEX IF NOT EXISTS`; `migrate()` runs the given SQL. No diff is ever applied automatically. | `src/model/model.ts:149`, `src/core/sqlo.ts:749`, `src/schema/diff.ts:4` |
+| Index names are per-schema | `Sqlo.define()` and `AsyncSqlo.define()` reject case-insensitive name collisions across tables on one connection. A failed definition reserves no names. Attached schemas have separate namespaces. | `src/schema/validate.ts` |
 | `column.comment` is inert | Documentation only: not in DDL, not in `schemaDiff`'s comparison key, not readable from the database. | `src/schema/types.ts:61`, `src/schema/diff.ts:96` |
 
+</details>
+
 ### Query building
+
+<details>
+<summary>When SQL is compiled or executed</summary>
 
 | Behavior | Actual semantics | Source |
 |---|---|---|
 | WHERE safety net | An operator object with no effective operator, an unknown operator, a `between` without two elements, or a non-plain object value throws. Empty `in` / array conditions compile to `0` (no rows) and empty `notIn` to `1` (all rows) rather than to invalid SQL. | `src/query/query-builder.ts:571`, `src/query/query-builder.ts:592` |
 | AND/OR precedence | Condition groups are joined left to right; when the operator changes, the accumulated SQL is parenthesised only if it is already compound. Caller fragments are parenthesised when they contain a top-level `AND`/`OR`, detected structurally (quotes, brackets and parentheses are skipped). | `src/query/query-builder.ts:459`, `src/query/query-builder.ts:648` |
 
+</details>
+
 ### Model writes
+
+<details>
+<summary>Write semantics and safeguards</summary>
 
 | Behavior | Actual semantics | Source |
 |---|---|---|
 | `update()` / `delete()` need a WHERE | The condition is compiled first; an empty clause throws instead of producing a full-table statement. `deleteAll()` is the explicit full-table escape hatch. | `src/model/model.ts:303`, `src/model/model.ts:325`, `src/model/model.ts:343` |
 | Insert resolves the row with a second statement | `run().lastInsertRowid` is used for rowid tables and the primary-key columns for `WITHOUT ROWID` tables. `INSERT … RETURNING` is deliberately avoided because it returns pre-`AFTER`-trigger values. | `src/model/model.ts:85`, `src/model/model.ts:161` |
 
+</details>
+
 ### Transactions and lock contention
+
+<details>
+<summary>When a transaction waits, rolls back or retries</summary>
 
 | Behavior | Actual semantics | Source |
 |---|---|---|
 | Transaction shape | Top level `BEGIN` / `COMMIT` / `ROLLBACK`; nested `SAVEPOINT "sqlo_sp_<depth>"` / `RELEASE`, and a failed nested rollback also releases the savepoint so a long transaction cannot accumulate them. A failing `COMMIT` triggers `ROLLBACK` and restores the depth so the connection is never left inside an orphaned transaction. | `src/core/sqlo.ts:543`, `src/core/sqlo.ts:579` |
 | Lock contention retry | `transaction(fn, { retry })` re-runs from a fresh `BEGIN` on SQLITE_BUSY with backoff `50 * 2 ** (n - 1)` ms via `Atomics.wait` (blocking the thread). Other errors propagate immediately; nested savepoint transactions are never retried; at most `retry` re-runs. | `src/core/sqlo.ts:511`, `src/core/sqlo.ts:533` |
-| Async retry | Same arithmetic, but the wait is a `setTimeout` promise, so the dispatch lane stays free while backing off. | `src/async/async.ts:591` |
+| Async retry | Same arithmetic, but the wait is a `setTimeout` promise, so the dispatch lane stays free while backing off. | `src/async/async.ts:594` |
 | Async callbacks rejected | Returning a thenable from the sync `transaction()` throws `TypeError`, because the callback would resume after the transaction committed. | `src/core/sqlo.ts:563` |
-| `close()` inside a transaction | Throws, so the enclosing `transaction()` block cannot believe it can still commit against a reopened connection. Type-only getters and statement helpers also re-check the connection state before use. | `src/core/sqlo.ts:899`, `src/core/sqlo.ts:960` |
+| `close()` inside a transaction | Throws, so the enclosing `transaction()` block cannot believe it can still commit against a reopened connection. Type-only getters and statement helpers also re-check the connection state before use. | `src/core/sqlo.ts:880`, `src/core/sqlo.ts:941` |
+
+</details>
 
 ### Single-connection semantics
+
+<details>
+<summary>What runs on the calling thread</summary>
 
 | Behavior | Actual semantics | Source |
 |---|---|---|
 | One synchronous connection per process | Every statement, `busy_timeout` wait and retry backoff runs on the calling thread. Two connections in one process contending for the write lock cannot let the lock holder commit while the other waits, so the wait only expires. Cross-process contention is unaffected. | `src/core/sqlo.ts:191`, `src/core/sqlo.ts:538` |
-| Row normalisation | `node:sqlite` returns null-prototype rows; `all` / `get` / `prepare().all()` copy them to plain objects so spreading, `JSON.stringify` and deep equality behave as expected. `db.raw()` returns the raw objects. | `src/core/sqlo.ts:1090` |
+| Row normalisation | `node:sqlite` returns null-prototype rows; `all` / `get` / `prepare().all()` copy them to plain objects so spreading, `JSON.stringify` and deep equality behave as expected. `db.raw()` returns the raw objects. | `src/core/sqlo.ts:1071` |
 | Boolean binding | `true`/`false` are converted to `1`/`0` for every statement in both the sync and the worker layer; `node:sqlite` rejects booleans. Rows read back as `number`. | `src/core/bind.ts:11`, `src/async/async-worker.ts:122` |
 | `journalMode` is applied only when set | The PRAGMA runs only when the option is present, because the mode persists in the file: a database already in WAL stays in WAL unless `'DELETE'` is passed explicitly. | `src/core/sqlo.ts:203`, `src/core/sqlo.ts:239` |
 
+</details>
+
 ### Prepared-statement cache
+
+<details>
+<summary>Reuse, eviction and invalidation</summary>
 
 | Behavior | Actual semantics | Source |
 |---|---|---|
-| Prepared-statement cache | Per connection, keyed by the exact SQL text, LRU order maintained by delete+set, bounded by `statementCache` (default 128; `0` disables caching but statements are still prepared). Cleared when `exec()` / `run()` see `CREATE`/`ALTER`/`DROP` of a table, index, view, trigger or virtual table, or `VACUUM`/`ATTACH`/`DETACH`, and after `attach()`, `detach()`, each migration, and `open()`/`close()`. | `src/core/sqlo.ts:979`, `src/core/sqlo.ts:1087` |
-| Statement cache and DDL through `raw()` | `db.raw()` returns the driver object, so its DDL is invisible to the detection above; call `clearStatementCache()` after it. | `src/core/sqlo.ts:254`, `src/core/sqlo.ts:920` |
+| Prepared-statement cache | Per connection, keyed by the exact SQL text, LRU order maintained by delete+set, bounded by `statementCache` (default 128; `0` disables caching but statements are still prepared). Cleared when `exec()` / `run()` see `CREATE`/`ALTER`/`DROP` of a table, index, view, trigger or virtual table, or `VACUUM`/`ATTACH`/`DETACH`, and after `attach()`, `detach()`, each migration, and `open()`/`close()`. | `src/core/sqlo.ts:960`, `src/core/sqlo.ts:1068` |
+| Statement cache and DDL through `raw()` | `db.raw()` returns the driver object, so its DDL is invisible to the detection above; call `clearStatementCache()` after it. | `src/core/sqlo.ts:254`, `src/core/sqlo.ts:901` |
+
+</details>
 
 ### Migrations
 
+<details>
+<summary>Tracking applied changes</summary>
+
 | Behavior | Actual semantics | Source |
 |---|---|---|
-| Migration bookkeeping | `_sqlo_migrations(name, applied_at, checksum)` per schema; `BEGIN IMMEDIATE` per migration; applied set re-read inside the transaction; checksum `sha256(name \0 up \0 down)`; up-only. | `src/migration/migration.ts:43`, `src/core/sqlo.ts:838`, `src/migration/migration.ts:97` |
-| Migration failure reporting | Every failure is wrapped as `Error('Migration "<name>" failed (<scope>).', { cause })`; the original error — including the `TypeError` for an async `up()` — is on `cause`. | `src/core/sqlo.ts:848`, `src/core/sqlo.ts:1061` |
-| `migrationStatus()` is read-only | The version table is created only by `migrate()`; status reports `appliedAt: null` when the table does not exist. | `src/core/sqlo.ts:883` |
+| Migration bookkeeping | `_sqlo_migrations(name, applied_at, checksum)` per schema; `BEGIN IMMEDIATE` per migration; applied set re-read inside the transaction; checksum `sha256(name \0 up \0 down)`; up-only. | `src/migration/migration.ts:43`, `src/core/sqlo.ts:819`, `src/migration/migration.ts:97` |
+| Migration failure reporting | Every failure is wrapped as `Error('Migration "<name>" failed (<scope>).', { cause })`; the original error — including the `TypeError` for an async `up()` — is on `cause`. | `src/core/sqlo.ts:829`, `src/core/sqlo.ts:1042` |
+| `migrationStatus()` is read-only | The version table is created only by `migrate()`; status reports `appliedAt: null` when the table does not exist. | `src/core/sqlo.ts:864` |
+
+</details>
 
 ### Async and multi-tenant isolation
 
+<details>
+<summary>Worker ownership and tenant connection boundaries</summary>
+
 | Behavior | Actual semantics | Source |
 |---|---|---|
-| Async worker ownership | One worker per `AsyncSqlo`, with its own `DatabaseSync`, statement cache and transaction depth. Ordinary operations are serialised on a FIFO lane; while a transaction is open, only calls from that transaction's `AsyncLocalStorage` context bypass the lane. A dead worker makes every later call reject instead of hanging. | `src/async/async.ts:389`, `src/async/async.ts:406` |
-| Async transaction isolation | A concurrent flow that shares the connection never joins an open transaction; it queues. Transaction identity is a numeric id, so a continuation leaking past the callback cannot join the next transaction. | `src/async/async.ts:583`, `src/async/async.ts:607` |
+| Async worker ownership | One worker per `AsyncSqlo`, with its own `DatabaseSync`, statement cache and transaction depth. Ordinary operations are serialised on a FIFO lane; while a transaction is open, only calls from that transaction's `AsyncLocalStorage` context bypass the lane. A dead worker makes every later call reject instead of hanging. | `src/async/async.ts:390`, `src/async/async.ts:407` |
+| Async transaction isolation | A concurrent flow that shares the connection never joins an open transaction; it queues. Await each nested transaction or migration before using the enclosing scope again. Operations through the enclosing scope and overlapping siblings are rejected while a child is active. If a callback returns while its child is still running, Sqlo waits for the child to finish and rolls back the enclosing scope. | `src/async/async.ts` |
 | Tenant isolation | `MultiSqlo` validates `userId`, rejects file names containing separators or `..`, rejects two users mapped to one file, and overrides any caller-supplied `path`. Baseline migrations run on first access and are idempotent. | `src/core/multi-sqlo.ts:104`, `src/core/multi-sqlo.ts:169` |
 | Tenant eviction | At `maxOpen` (default 100) the least-recently-used connection is closed and dropped before a new one opens; `closeAll()` keeps connections that fail to close so the caller can retry. | `src/core/multi-sqlo.ts:151`, `src/core/multi-sqlo.ts:219` |
 | Attached-database limits | Attaching is SQLite's own mechanism: at most 10 attached databases in a default build (`SQLITE_MAX_ATTACHED`), no `REFERENCES` into another database (parse error), and atomicity per file rather than across files. | `src/core/sqlo.ts:644`, `src/core/sqlo.ts:668` |
 
+</details>
+
 ### Logging
+
+<details>
+<summary>Configure and interpret emitted events</summary>
 
 | Behavior | Actual semantics | Source |
 |---|---|---|
@@ -1619,18 +1964,25 @@ db.all('SELECT * FROM users WHERE email = ?', 'a@b.c');
 
 `onLog` is called for `query`, `transaction`, `schema`, `connection` and `migrate` events; the entry carries the SQL text and bound parameters verbatim, so masking sensitive values is the caller's responsibility. A throwing handler is swallowed, and events emitted from inside the handler are dropped by a re-entrancy guard, so a handler may itself use the database.
 
+</details>
+
+</details>
+
 ## Errors
+
+<details>
+<summary>Messages, causes and handling</summary>
 
 `Sqlo` adds no error codes of its own: messages are the contract, and `node:sqlite` failures keep their `errcode` / `errstr`. `isBusyError` / `isConstraintError` classify them.
 
 | Code / message | When it is raised | How to handle |
 |---|---|---|
 | `ERR_SQLITE_ERROR` (+ `errcode`, `errstr`) | Any SQLite failure raised by `node:sqlite`: syntax errors, constraints, locks, I/O. | Branch with `isConstraintError` / `isBusyError`, or read `errcode` against `SQLITE`. Source: `src/core/error.ts:13`. |
-| `Invalid journalMode: "<value>". Expected one of: DELETE, TRUNCATE, PERSIST, MEMORY, WAL, OFF.` | `journalMode` is not one of the six modes. | Pass a listed mode, or omit the option. Source: `src/core/sqlo.ts:184`, `src/async/async.ts:230`. |
+| `Invalid journalMode: "<value>". Expected one of: DELETE, TRUNCATE, PERSIST, MEMORY, WAL, OFF.` | `journalMode` is not one of the six modes. | Pass a listed mode, or omit the option. Source: `src/core/sqlo.ts:184`, `src/async/async.ts:231`. |
 | `Invalid busyTimeout: <value>. Expected an integer >= 0.` | `busyTimeout` is not a non-negative integer. | Pass `0` for fail-fast behaviour or a positive integer. Source: `src/core/sqlo.ts:192`. |
 | `Invalid statementCache: <value>. Expected an integer >= 0.` | `statementCache` is not a non-negative integer. | Pass `0` to disable the cache. Source: `src/core/sqlo.ts:197`. |
 | `Invalid schema for table "<name>":` + indented list | `validateSchema` produced errors: missing `type`, unsafe type name, `autoIncrement` misuse, `WITHOUT ROWID` without a primary key, `STRICT` with a disallowed type, invalid `references` identifiers or actions, bound parameters in `DEFAULT`/`CHECK`/index `WHERE`, duplicate or empty index declarations. | Fix the schema; the list names the offending column or index. Source: `src/schema/validate.ts:66`, `src/core/sqlo.ts:705`. |
-| `Index name "<name>" is already used by table "<owner>" in schema "<schema>". …` | Two tables on one connection declare the same index name in the same schema. | Rename one index; SQLite index names are per-schema. Source: `src/core/sqlo.ts:737`. |
+| `Index name "<name>" is already used by table "<owner>" in schema "<schema>". …` | Two tables on one connection declare the same index name in the same schema. | Rename one index; SQLite index names are per-schema. Source: `src/schema/validate.ts`. |
 | `Invalid/unsafe column type: "<type>". …` | The type contains characters outside letters/digits/spaces/optional numeric size, or a constraint keyword. | Use a plain type name. Source: `src/schema/validate.ts:54`, `src/schema/ddl.ts:78`. |
 | `AUTOINCREMENT requires a single-column INTEGER PRIMARY KEY.` | `columnDDL` receives `autoIncrement` without an `INTEGER` primary key. | Use `{ type: 'INTEGER', primaryKey: true, autoIncrement: true }`. Source: `src/schema/ddl.ts:91`. |
 | `Column "<col>": AUTOINCREMENT is not allowed in a WITHOUT ROWID table.` | `WITHOUT ROWID` combined with `autoIncrement`. | Drop one of the two. Source: `src/schema/ddl.ts:161`, `src/schema/validate.ts:111`. |
@@ -1650,31 +2002,36 @@ db.all('SELECT * FROM users WHERE email = ?', 'a@b.c');
 | `Cannot resolve row after insert on WITHOUT ROWID table "<table>": primary key column "<pk>" was not provided in insert data.` | Inserting into a `WITHOUT ROWID` table without every key column. | Supply all primary-key columns. Source: `src/model/model.ts:97`. |
 | `Table "<table>" has no primary key column defined. Use findOne() instead.` / `Table "<table>" has a composite primary key (<cols>). Use findOne({ ... }) with all key columns instead.` | `findById()` on a table it cannot address by one value. | Use `findOne({ … })`. Source: `src/model/model.ts:239`, `src/model/model.ts:246`. |
 | `insertMany: chunkSize must be a positive integer, got <value>.` | `chunkSize` is not an integer `>= 1`. | Omit it (single transaction) or pass a positive integer. Source: `src/model/model.ts:200`. |
-| `Database is closed.` / `Database connection is not open.` | A statement is issued after `close()`, or the raw connection was closed through `raw()`. | Call `db.open()` or create a new `Sqlo`. Source: `src/core/sqlo.ts:961`. |
-| `Cannot close the database inside a transaction — commit or roll back first.` | `close()` while a transaction is open. | Finish the transaction first. Source: `src/core/sqlo.ts:903`. |
+| `Database is closed.` / `Database connection is not open.` | A statement is issued after `close()`, or the raw connection was closed through `raw()`. | Call `db.open()` or create a new `Sqlo`. Source: `src/core/sqlo.ts:942`. |
+| `Cannot close the database inside a transaction — commit or roll back first.` | `close()` while a transaction is open. | Finish the transaction first. Source: `src/core/sqlo.ts:884`. |
 | `backup() cannot run inside a transaction — SQLite cannot VACUUM inside a transaction.` | `backup()` inside a transaction. | Run it outside the transaction. Source: `src/core/sqlo.ts:343`. |
 | `Sqlo.transaction() received an async callback (returned a Promise). …` | The sync `transaction()` callback returned a thenable. | Use `AsyncSqlo.transaction()`, or a synchronous callback. Source: `src/core/sqlo.ts:567`. |
 | `Invalid table name "<name>": expected "table" or "schema.table".` | `tableExists()` received a name with more than one dot. | Pass `"table"` or `"schema.table"`. Source: `src/core/sqlo.ts:318`. |
 | `Invalid database name: "<name>". ATTACH requires a plain name without dots.` | `attach()` schema name contains a dot. | Use a plain name such as `'audit'`. Source: `src/core/sqlo.ts:650`. |
-| `Every migration must have a non-empty name.` / `Duplicate migration name: "<name>".` | A migration in the array has an empty name, or two share a name. | Give every migration a unique, non-empty name. Source: `src/core/sqlo.ts:799`, `src/core/sqlo.ts:802`. |
-| `Migration "<name>" changed after it was applied (checksum mismatch). Applied migrations must stay immutable.` | An already-applied migration's `name`/`up`/`down` text changed. | Revert the edit and add a new migration instead. Source: `src/core/sqlo.ts:820`, `src/core/sqlo.ts:754`. |
-| `Migration "<name>" failed (transaction rolled back).` / `… (rolled back to savepoint).` / `Migration "<name>" failed. DB has been rolled back.` | The migration SQL or `up()` threw. The original error is in `cause`. | Fix the migration; earlier migrations stay applied. Source: `src/core/sqlo.ts:848`, `src/async/async.ts:779`. |
-| `Migration "<name>" returned a Promise from an async up(). …` | A sync `migrate()` received an async `up()`. Reached through `cause`. | Use a synchronous `up()`, or `AsyncSqlo.migrate()`. Source: `src/core/sqlo.ts:1061`. |
+| `Every migration must have a non-empty name.` / `Duplicate migration name: "<name>".` | A migration in the array has an empty name, or two share a name. | Give every migration a unique, non-empty name. Source: `src/core/sqlo.ts:780`, `src/core/sqlo.ts:783`. |
+| `Migration "<name>" changed after it was applied (checksum mismatch). Applied migrations must stay immutable.` | An already-applied migration's `name`/`up`/`down` text changed. | Revert the edit and add a new migration instead. Source: `src/core/sqlo.ts:801`, `src/core/sqlo.ts:735`. |
+| `Migration "<name>" failed (transaction rolled back).` / `… (rolled back to savepoint).` / `Migration "<name>" failed. DB has been rolled back.` | The migration SQL or `up()` threw. The original error is in `cause`. | Fix the migration; earlier migrations stay applied. Source: `src/core/sqlo.ts:829`, `src/async/async.ts:782`. |
+| `Migration "<name>" returned a Promise from an async up(). …` | A sync `migrate()` received an async `up()`. Reached through `cause`. | Use a synchronous `up()`, or `AsyncSqlo.migrate()`. Source: `src/core/sqlo.ts:1042`. |
 | `Cannot load .mjs migration synchronously: "<file>". …` / `Cannot load ESM migration "<file>" synchronously. …` | `loadMigrationsSync` met an `.mjs` file, or a `.js`/`.cjs` file that is ESM or has top-level await. | Use `loadMigrations()`. Source: `src/migration/migration.ts:148`, `src/migration/migration.ts:162`. |
 | `Failed to parse table definition JSON "<path>": <reason>` / `Table definition JSON "<path>" must contain a single object, got <kind>.` / `Invalid table definition "<path>":` + list | `loadTableDefSync` failed to parse or to validate the file. | Fix the JSON; validation errors name the column or index. Source: `src/schema/json.ts:43`, `src/schema/json.ts:47`, `src/schema/json.ts:54`. |
 | `Table "<table>" does not exist.` | `reflectTableSchema()` for a missing table. | Check the name, or use `db.tableExists()`. Source: `src/schema/reflect.ts:94`. |
 | `Invalid SQL identifier: "<name>". …` / `Invalid identifier: "<name>". …` | `quoteIdent` / `sql.ident` received characters outside `/^[A-Za-z_][A-Za-z0-9_$]*(\.[A-Za-z_][A-Za-z0-9_$]*)*$/`. | Pass a plain identifier; bind the value instead. Source: `src/query/sql.ts:33`, `src/query/sql.ts:146`. |
 | `sql`...` must be used as a tagged template literal, not a function call.` | `sql` was called as `sql('…')`. | Use `` sql`…` ``. Source: `src/query/sql.ts:96`. |
 | `Invalid userId: "<id>". Must match /^[A-Za-z0-9][A-Za-z0-9._-]*$/ …` / `fileName() for "<id>" must be a plain file name, got "<name>".` / `fileName() maps both "<a>" and "<b>" to "<file>" — each tenant must have its own database file.` / `Invalid maxOpen: <n>. Expected a positive integer or Infinity.` | `MultiSqlo` input validation. | Fix the tenant id, the `fileName` strategy or `maxOpen`. Source: `src/core/multi-sqlo.ts:106`, `src/core/multi-sqlo.ts:133`, `src/core/multi-sqlo.ts:139`, `src/core/multi-sqlo.ts:89`. |
-| `AsyncSqlo worker exited unexpectedly (code <n>). Create a new AsyncSqlo instance.` / `AsyncSqlo worker has exited. Create a new AsyncSqlo instance to continue.` / `AsyncSqlo worker was terminated. Create a new AsyncSqlo instance.` | The worker thread died or was terminated. | Create a new `AsyncSqlo`; every later call rejects. Source: `src/async/async.ts:317`, `src/async/async.ts:318`, `src/async/async.ts:916`. |
+| `AsyncSqlo worker exited unexpectedly (code <n>). Create a new AsyncSqlo instance.` / `AsyncSqlo worker has exited. Create a new AsyncSqlo instance to continue.` / `AsyncSqlo worker was terminated. Create a new AsyncSqlo instance.` | The worker thread died or was terminated. | Create a new `AsyncSqlo`; every later call rejects. Source: `src/async/async.ts:318`, `src/async/async.ts:319`, `src/async/async.ts:919`. |
 | Warning `SQLO_SCHEMA_WARNING`: `Column "<col>" has a non-standard type "<type>". …` | `define()` accepted a type outside the mapped set. | Intentional: the type is emitted verbatim. Otherwise fix the typo. Source: `src/schema/validate.ts:99`, `src/core/sqlo.ts:711`. |
 | Warning `SQLO_FOREIGN_KEYS_DISABLED` | `references` declared on a connection with `enableForeignKeyConstraints: false`. | Enable enforcement, or accept that actions do not fire. Source: `src/core/sqlo.ts:718`. |
 
+</details>
+
 ## Compatibility
+
+<details>
+<summary>Platform and version constraints</summary>
 
 | Item | Value | Notes |
 |---|---|---|
-| Node.js | `>= 22.5.0` | The version where `node:sqlite` shipped; declared in `package.json` `engines`. Node marks the module experimental, so on releases that still gate it, start Node with `--experimental-sqlite`. |
+| Node.js | 22.x from 22.18.0, or 24.4.0 and later | Both ranges support native connection state and integer/constraint options. Node 23 and Node 24.0–24.3 are outside the contract; no SQLite flag is required. |
 | Tested matrix | Node 22 and 24 on Ubuntu; Node 24 on macOS and Windows | The full suite runs on Ubuntu. |
 | Module system | ESM only | `"type": "module"`, one entry point. Import with `import { Sqlo } from '@chaeco/sqlo'`. |
 | Runtime dependencies | none | `node:sqlite`, `node:worker_threads`, `node:async_hooks`, `node:fs`, `node:path`, `node:crypto` and `node:url` are the only imports. |
@@ -1700,21 +2057,33 @@ db.all('SELECT * FROM users WHERE email = ?', 'a@b.c');
 | `journalMode` is not applied by default | known limitation | The mode persists in the database file; pass the option explicitly to change it. |
 | Column type names are emitted verbatim | known limitation | Affinity applies for non-standard names, which raise `SQLO_SCHEMA_WARNING` and map to `string` in TypeScript. |
 
+</details>
+
 ## Docs
+
+<details>
+<summary>Reference files and the runnable example</summary>
 
 | File | Contents |
 |---|---|
 | [README.md](README.md) | This document: install, quick start, the full API, behaviour, errors and compatibility. |
 | [README.zh-CN.md](README.zh-CN.md) | Simplified Chinese version of this document. |
 | [CHANGELOG.md](CHANGELOG.md) | Release history, one entry per version. |
-| [AGENTS.md](AGENTS.md) | Agent and contributor guide: path map, build/test commands, conventions, gotchas and the verification checklist. |
+| [AGENTS.md](AGENTS.md) | Contribution rules and required checks. |
 | [llms.txt](llms.txt) | Compact, machine-readable overview of the package and its API for LLM context. |
 | [llms-full.txt](llms-full.txt) | Single-file bundle of `llms.txt`, `AGENTS.md`, both READMEs and the basic example, generated by `npm run docs:llms`. |
 | [examples/basic/README.md](examples/basic/README.md) | Runnable end-to-end example (in Chinese): migrations, schema DSL, CRUD, joins, transactions, `ATTACH`, `MultiSqlo`, backup. |
 
+</details>
+
 ## License
 
+<details>
+<summary>License terms</summary>
+
 MIT. See [LICENSE](./LICENSE) for the full text.
+
+</details>
 
 
 # ===== FILE: README.zh-CN.md =====
@@ -1723,9 +2092,35 @@ MIT. See [LICENSE](./LICENSE) for the full text.
 
 `@chaeco/sqlo` 是一个构建在 Node.js 内置 `node:sqlite` 之上的同步、仅支持 SQLite 的 ORM：普通对象 schema DSL、类型化 CRUD 模型、流式查询构造器、SQL 迁移与可选的 worker 线程封装，零第三方运行时依赖。
 
+[English](./README.md) · [安装](#安装) · [快速开始](#快速开始) · [API](#api) · [错误](#错误)
+
+<details open>
+<summary><strong>架构图 · SQLite 的同步与异步执行路径</strong></summary>
+
+```mermaid
+flowchart TD
+    App["应用"] --> Sync["Model 与 QueryBuilder"]
+    App --> Async["AsyncModel 与 AsyncQueryBuilder"]
+    Sync --> Core["Sqlo"]
+    Async --> Client["AsyncSqlo"]
+    Client -->|RPC| Worker["工作线程"]
+    Core --> Local["调用线程的 DatabaseSync"]
+    Worker --> Remote["工作线程的 DatabaseSync"]
+    Pool["MultiSqlo"] -->|每个已打开的租户拥有独立实例| Core
+```
+
+两种查询构造器都在调用线程生成 SQL。`Sqlo` 直接在该线程执行，`AsyncSqlo` 则把操作发给持有独立 `node:sqlite` 连接的工作线程。`MultiSqlo` 按租户管理同步连接。
+
+</details>
+
 **[English](./README.md) · [简体中文](./README.zh-CN.md) · [更新日志](./CHANGELOG.md) · [llms.txt](./llms.txt) · [AGENTS.md](./AGENTS.md)**
 
 ## 安装
+
+<details open>
+<summary>安装命令、运行环境与模块要求</summary>
+
+**0.9.0：** Worker 中同一层的嵌套事务请逐个等待；回调返回后，对应句柄和绑定的模型不再可用。详见[更新日志](./CHANGELOG.md)。
 
 ```bash
 npm install @chaeco/sqlo
@@ -1733,7 +2128,7 @@ npm install @chaeco/sqlo
 
 | 要求 | 取值 | 说明 |
 |---|---|---|
-| Node.js | `>= 22.5.0` | `node:sqlite` 首次发布的版本；由 `package.json` 的 `engines` 声明。Node.js 将该模块标记为实验性，在仍需要开关的版本上，请以 `--experimental-sqlite` 启动 Node。 |
+| Node.js | 22.x 从 22.18.0 起，或 24.4.0 及以上 | 依赖原生连接状态和整数、约束选项；不支持 Node 23 或 24.0–24.3。无需 SQLite 实验标志。 |
 | 模块体系 | 仅 ESM | `"type": "module"`；`main` 与 `types` 指向 `dist/index.js` 与 `dist/index.d.ts`。不提供 CommonJS 构建。 |
 | 运行时依赖 | 无 | 没有 postinstall，没有原生二进制，没有编译步骤。 |
 | 数据库 | SQLite | 通过 `node:sqlite` 的 `DatabaseSync` 访问；不支持其它数据库引擎。 |
@@ -1744,7 +2139,14 @@ import { Sqlo } from '@chaeco/sqlo';
 const db = new Sqlo({ path: './app.db' }); // 或 new Sqlo('./app.db')，或 { path: ':memory:' }
 ```
 
+</details>
+
 ## 快速开始
+
+<details open>
+<summary>定义、创建并查询内存表</summary>
+
+保存为 `quick-start.mjs`，运行 `node quick-start.mjs`。示例使用内存库，不会创建数据库文件。
 
 ```ts
 import { Sqlo } from '@chaeco/sqlo';
@@ -1780,7 +2182,12 @@ db.close();
 | 查询 | `model.query()` | 流式 SELECT 构造器；终端方法是 `all`、`first`、`count`、`pluck`。 |
 | 关闭 | `db.close()` | 在事务内调用会抛错。 |
 
+</details>
+
 ## API
+
+<details>
+<summary>连接、模型、查询与表结构工具</summary>
 
 本节代码片段沿用[快速开始](#快速开始)中创建的 `db` 与 `users`。类成员与顶层导出使用同一套契约结构，只是层级更深一层。
 
@@ -1803,6 +2210,9 @@ db.close();
 | `isBusyError`、`isConstraintError`、`SQLITE` | 函数 / 值 | SQLite 错误分类 |
 
 ### `new Sqlo(options?) => Sqlo`
+
+<details>
+<summary>创建连接并设置 SQLite 参数</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -1841,6 +2251,9 @@ lazy.close();
 
 #### 连接状态
 
+<details>
+<summary>查看与管理连接状态</summary>
+
 | 成员 | 类型 | 行为 |
 |---|---|---|
 | `db.isOpen` | `boolean`（getter） | 反映 `DatabaseSync.isOpen`。`close()` 之后或构造时 `open: false` 时为 `false`。 |
@@ -1858,7 +2271,14 @@ db.clearStatementCache();
 console.log(db.isOpen, db.version, db.statementCacheSize);
 ```
 
+</details>
+
+</details>
+
 ### `db.define(schema) => Model`
+
+<details>
+<summary>从表定义得到类型化模型</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -1880,6 +2300,9 @@ users.sync();
 
 #### Schema DSL：`TableDef`
 
+<details>
+<summary>表属性与约束</summary>
+
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `name` | `string` | 是 | `"table"`，或附加库使用的 `"schema.table"`。必须匹配 `/^[A-Za-z_][A-Za-z0-9_$]*(\.[A-Za-z_][A-Za-z0-9_$]*)?$/`。 |
@@ -1892,7 +2315,12 @@ users.sync();
 
 表选项按 SQLite 要求的顺序输出：`WITHOUT ROWID, STRICT`（`STRICT WITHOUT ROWID` 是语法错误）。
 
+</details>
+
 #### Schema DSL：`ColumnDef`
+
+<details>
+<summary>字段选项与默认值</summary>
 
 | 字段 | 类型 | 默认值 | 生成的 SQL / 效果 |
 |---|---|---|---|
@@ -1912,7 +2340,12 @@ users.sync();
 
 `RefAction` 取值：`'CASCADE'`、`'SET NULL'`、`'SET DEFAULT'`、`'RESTRICT'`、`'NO ACTION'`。
 
+</details>
+
 #### Schema DSL：`IndexDef`
+
+<details>
+<summary>索引属性和唯一性</summary>
 
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
@@ -1921,7 +2354,12 @@ users.sync();
 | `unique` | `boolean` | 否 | 生成 `CREATE UNIQUE INDEX`。 |
 | `where` | `SqlFragment \| string` | 否 | 部分索引谓词，追加为 `WHERE <expr>`；不得带参数。 |
 
+</details>
+
 #### 列类型与 JavaScript 类型
+
+<details>
+<summary>SQLite 与 JS 值的对应关系</summary>
 
 | SQLite 类型 | TypeScript 行类型 | TypeScript 写入类型 | 允许用于 `STRICT` |
 |---|---|---|---|
@@ -1941,7 +2379,12 @@ users.sync();
 
 非标准名称合法（SQLite 按类型亲和性处理），但会触发 `SQLO_SCHEMA_WARNING`；由于不在映射集合内，TypeScript 侧按 `string` 处理。`ANY` 在 `STRICT` 表中可用；在非 `STRICT` 表中它同样不在映射集合内，因此会告警并按 `string` 处理。
 
+</details>
+
 #### 可空性与插入必填规则
+
+<details>
+<summary>哪些字段允许为空或省略</summary>
 
 | 字段形态 | 行类型 | 插入时是否必填 |
 |---|---|---|
@@ -1974,11 +2417,21 @@ type NewPost = InsertOf<typeof postsSchema>;  // id 与 createdAt 可选
 type PostPatch = PatchOf<typeof postsSchema>;
 ```
 
+</details>
+
 #### 通过 JSON 定义表结构
+
+<details>
+<summary>从文件加载表定义</summary>
 
 `check`、`checks` 与部分索引的 `where` 也接受普通 SQL 字符串，因此整份表定义可以放在 JSON 文件里，用 `loadTableDefSync` 加载。JSON 无法表达带绑定参数的片段，因此其中的约束必须是字符串表达式。
 
+</details>
+
 #### 共享基础字段
+
+<details>
+<summary>跨表复用字段</summary>
 
 `baseColumns`（用于 `Sqlo`、`AsyncSqlo` 和 `MultiSqlo.options`）在连接级别声明一次字段。它们会在校验与 DDL 生成之前合并进每个 `define()` schema，同名时 schema 自己的字段优先，并且和普通字段一样参与 `RowOf` / `InsertOf` / `PatchOf`。
 
@@ -1998,7 +2451,12 @@ users.sync(); // 创建 id、created_at、name
 const row = users.insert({ name: 'alice' }); // { id: number; created_at: string; name: string }
 ```
 
+</details>
+
 #### 复合主键与 `WITHOUT ROWID`
+
+<details>
+<summary>声明多列联合主键</summary>
 
 多于一个 `primaryKey` 字段会生成表级 `PRIMARY KEY (a, b)`；若在每个字段上都写 `PRIMARY KEY`，SQLite 会直接拒绝。`WITHOUT ROWID` 表受支持，要求存在主键，且通常是复合主键。
 
@@ -2025,18 +2483,35 @@ const m = memberships.findOne({ orgId: 1, userId: 2 });
 
 `findById()` 只接受单个值，在复合主键表上会抛错，而不是只匹配第一个键列。`AUTOINCREMENT` 在 `WITHOUT ROWID` 表中于 `define()` 阶段即被拒绝，因为它依赖 rowid。
 
+</details>
+
 #### 注释仅供文档参考
+
+<details>
+<summary>表结构注释的作用范围</summary>
 
 | 位置 | 效果 |
 |---|---|
 | `TableDef.comment` | 保留在 schema 对象中；不出现在 DDL；被 `schemaDiff` 忽略；`reflectTableSchema` 不返回；`loadTableDefSync` 原样保留。 |
 | `ColumnDef.comment` | 规则同上。SQLite 没有列注释语法，因此不存在经过数据库的往返。 |
 
+</details>
+
 #### 外键默认开启
+
+<details>
+<summary>引用约束对关联表的影响</summary>
 
 `enableForeignKeyConstraints` 默认为 `true`，因此声明的 `ON DELETE` / `ON UPDATE` 会生效。在关闭外键约束的连接上声明 `references`，会在 `define()` 时触发一次 `SQLO_FOREIGN_KEYS_DISABLED` 警告，因为这些动作会静默失效。
 
+</details>
+
+</details>
+
 ### `db.syncAll() => void`
+
+<details>
+<summary>为已注册的模型创建缺失对象</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -2049,7 +2524,12 @@ const m = memberships.findOne({ orgId: 1, userId: 2 });
 db.syncAll();
 ```
 
+</details>
+
 ### `db.exec(sql) => void`
+
+<details>
+<summary>执行不带绑定参数的 SQL</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -2062,7 +2542,12 @@ db.syncAll();
 db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)');
 ```
 
+</details>
+
 ### `db.all(sql, ...params) => Row[]`
+
+<details>
+<summary>读取全部匹配行</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -2076,7 +2561,12 @@ db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)');
 const rows = db.all('SELECT * FROM t WHERE id > ?', 10);
 ```
 
+</details>
+
 ### `db.get(sql, ...params) => Row | undefined`
+
+<details>
+<summary>读取单行或返回 undefined</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -2090,7 +2580,12 @@ const rows = db.all('SELECT * FROM t WHERE id > ?', 10);
 const one = db.get('SELECT * FROM t WHERE id = ?', 1);
 ```
 
+</details>
+
 ### `db.run(sql, ...params) => { changes, lastInsertRowid }`
+
+<details>
+<summary>写入数据并获取影响行数</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -2105,7 +2600,12 @@ const info = db.run('INSERT INTO t (name) VALUES (?)', 'alice');
 console.log(info.changes, info.lastInsertRowid);
 ```
 
+</details>
+
 ### `db.prepare(sql) => { all, get, run }`
+
+<details>
+<summary>复用参数化语句</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -2119,7 +2619,12 @@ const stmt = db.prepare('SELECT * FROM t WHERE name = ?');
 const alice = stmt.get('alice');
 ```
 
+</details>
+
 ### `db.transaction(fn, options?) => T`
+
+<details>
+<summary>提交、回滚与重试</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -2138,7 +2643,12 @@ db.transaction(() => {
 
 重试规则：退避为 `50 * 2 ** (attempt - 1)` 毫秒（`50`、`100`、`200`……），通过 `Atomics.wait` 实现，因此会阻塞线程。只有 SQLITE_BUSY 会被重试，且只对顶层事务生效——嵌套的 SAVEPOINT 事务属于外层事务，永不重试。`retry: n` 表示首次失败后最多再跑 `n` 次。
 
+</details>
+
 ### `db.migrate(migrations, options?) => MigrationDef[]`
+
+<details>
+<summary>显式应用待执行迁移</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -2158,6 +2668,9 @@ const status = db.migrationStatus(loadMigrationsSync('./migrations'));
 
 #### 迁移规则
 
+<details>
+<summary>执行顺序、校验和与历史记录</summary>
+
 | 规则 | 说明 |
 |---|---|
 | 版本表 | `_sqlo_migrations`，字段为 `name TEXT PRIMARY KEY NOT NULL`、`applied_at TEXT NOT NULL`、`checksum TEXT`，创建在目标 schema 中（附加库为 `"audit"."_sqlo_migrations"`）。缺少 `checksum` 的旧表会通过 `ALTER TABLE ... ADD COLUMN` 补齐；并发产生的 duplicate-column 错误会被忽略。 |
@@ -2168,7 +2681,12 @@ const status = db.migrationStatus(loadMigrationsSync('./migrations'));
 | JS 文件 | `.js` / `.cjs` 可以默认导出单个 `MigrationDef` 或它的数组（`.mjs` 通过异步加载器）。 |
 | 读取状态 | `migrationStatus()` 是只读的：它不会创建版本表。 |
 
+</details>
+
 #### 附加库的迁移
+
+<details>
+<summary>为指定附加库应用迁移</summary>
 
 ```ts
 db.attach('./data/audit.db', 'audit');
@@ -2183,7 +2701,14 @@ db.migrationStatus(auditMigrations, { schema: 'audit' });
 
 跨 schema 的 DDL 把 schema 前缀加在索引名上，而不是表名：`CREATE INDEX audit.idx ON events (msg)`（SQLite 不接受 `ON audit.events`）。
 
+</details>
+
+</details>
+
 ### `db.migrationStatus(migrations, options?) => MigrationStatus[]`
+
+<details>
+<summary>查询待执行与已执行记录</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -2197,7 +2722,12 @@ db.migrationStatus(auditMigrations, { schema: 'audit' });
 const status = db.migrationStatus([{ name: '001_init', up: 'SELECT 1' }]);
 ```
 
+</details>
+
 ### `db.attach(path, name) => void`
+
+<details>
+<summary>在当前连接上附加数据库</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -2218,7 +2748,12 @@ logs.insert({ msg: 'user created' });
 db.detach('audit'); // 见下一节
 ```
 
+</details>
+
 ### `db.detach(name) => void`
+
+<details>
+<summary>解除数据库关联</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -2226,7 +2761,12 @@ db.detach('audit'); // 见下一节
 
 **返回** `void`。`detach()` 会清空预编译语句缓存，因为 schema 名可能被复用。
 
+</details>
+
 ### `db.databaseList() => Array<{ name, file }>`
+
+<details>
+<summary>列出库名和文件位置</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -2239,7 +2779,12 @@ db.detach('audit'); // 见下一节
 db.databaseList(); // [{ name: 'main', file: '' }]
 ```
 
+</details>
+
 ### `db.tableExists(name) => boolean`
+
+<details>
+<summary>判断指定表是否存在</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -2253,7 +2798,12 @@ db.tableExists('users');      // true
 db.tableExists('audit.logs'); // 未附加该 schema 时为 false
 ```
 
+</details>
+
 ### `db.backup(target) => void`
+
+<details>
+<summary>将数据库快照写入文件</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -2266,7 +2816,12 @@ db.tableExists('audit.logs'); // 未附加该 schema 时为 false
 db.backup('/backups/app-2026-12-11.db');
 ```
 
+</details>
+
 ### `Model`
+
+<details>
+<summary>单表的类型化读写接口</summary>
 
 由 `db.define()` 返回；同时对外导出，便于配合自定义 `Executor` 直接使用。成员如下：
 
@@ -2309,6 +2864,9 @@ users.deleteAll();                       // 删除的行数
 
 #### `update()` / `delete()` 的迁移安全
 
+<details>
+<summary>哪些条件会阻止写入</summary>
+
 `update()` 与 `delete()` 在没有可用 `WHERE` 子句时拒绝执行，因此写错的条件既不会覆盖也不会清空整张表。有意为之的批量语句请走 `db.exec()`。无法安全绑定的条件同样会抛错，而不是退化成匹配全部：
 
 | 条件 | 结果 |
@@ -2322,7 +2880,14 @@ users.deleteAll();                       // 删除的行数
 db.exec("UPDATE users SET age = 0 WHERE email LIKE '%@example.com'"); // 显式批量更新
 ```
 
+</details>
+
+</details>
+
 ### `QueryBuilder`
+
+<details>
+<summary>构造 SELECT 并执行查询</summary>
 
 由 `model.query()` 获得；同时对外导出，便于配合自定义 `Executor` 使用。链式调用是同步的，终端方法才会执行。
 
@@ -2369,6 +2934,9 @@ const { sql, params } = users.query().where({ age: { gte: 18 } }).toSql();
 ```
 
 #### WHERE 表达式
+
+<details>
+<summary>筛选运算符与逻辑组合</summary>
 
 条件既可以是 `sql` 片段，也可以是「列名 → 值」的对象。列名会作为标识符加引号，所有值都会绑定。同一对象内的多个条目用 AND 连接；`orWhere()` 开启一个新的 OR 条件组。条件组按从左到右的顺序合并，当操作符发生变化时，已累积的复合子句会被加括号，使生成的 SQL 与链式调用顺序一致。
 
@@ -2419,7 +2987,12 @@ users.query().where(sql`age = 1 OR age = 2`).where({ name: 'x' });
 // SELECT * FROM "users" WHERE (age = 1 OR age = 2) AND "name" = ?
 ```
 
+</details>
+
 #### 联表查询
+
+<details>
+<summary>合并多张表的记录</summary>
 
 ```ts
 import { sql } from '@chaeco/sqlo';
@@ -2435,7 +3008,12 @@ const rows = posts
 
 `ON` 子句始终是片段：标识符保持原样，插值出的值变成绑定参数。`rightJoin` 与 `fullJoin` 需要支持 `RIGHT` / `FULL OUTER JOIN` 的 SQLite 构建（3.39 及以上）。
 
+</details>
+
 #### 聚合、分页与投影
+
+<details>
+<summary>分组、选列与限制结果行数</summary>
 
 ```ts
 users.query().count();                                    // number
@@ -2456,7 +3034,14 @@ users.query().select(sql`COUNT(*) AS "n"`, sql`status`).groupBy(sql`status`).all
 
 因此 `count()` 统计的是同一个构造器实际会返回的行数，包含 `limit()` / `offset()`。`pluck()` 与 `first()` 在构造器的副本上执行，原构造器可以继续复用。
 
+</details>
+
+</details>
+
 ### `MultiSqlo`
+
+<details>
+<summary>按租户管理独立连接</summary>
 
 每个租户一个 SQLite 文件和一个 `Sqlo` 连接。
 
@@ -2509,7 +3094,12 @@ pool.closeAll();
 
 达到 `maxOpen` 时，最久未使用的连接会在新连接打开前被关闭。你仍持有的、已被淘汰的连接在下一次使用时抛错；重新调用 `pool.for(userId)` 即可。
 
+</details>
+
 ### `AsyncSqlo`
+
+<details>
+<summary>将数据库操作交给工作线程</summary>
 
 Worker 线程封装：类型与 SQL 构造留在主线程，执行交给持有 `DatabaseSync` 连接的工作线程。每个终端调用都是一次 RPC。
 
@@ -2536,7 +3126,7 @@ Worker 线程封装：类型与 SQL 构造留在主线程，执行交给持有 `
 | `tableExists` | `(name: string) => Promise<boolean>` | — |
 | `version` | `() => Promise<string>` | 是方法，不是 getter。 |
 | `backup` | `(target: string) => Promise<void>` | 在事务回调内**抛出**。 |
-| `close` | `() => Promise<void>` | 等待排队工作完成后关闭 worker。在事务回调内**抛出**。 |
+| `close` | `() => Promise<void>` | 等待已入队的工作后关闭 Worker。重复调用返回同一个完成 Promise，不再接受新发起的外部工作。**禁止**在事务回调内调用。 |
 | `isOpen` | `boolean`（getter） | `close()`、`terminate()` 之后，或 worker 已死亡时为 `false`。 |
 | `terminate` | `() => void` | 立即终止 worker；进行中与后续操作全部拒绝。 |
 
@@ -2556,6 +3146,9 @@ await db.close();
 
 #### 异步事务
 
+<details>
+<summary>用同一个事务句柄执行多项操作</summary>
+
 ```ts
 const users = db.define({
   name: 'users',
@@ -2572,14 +3165,21 @@ await db.transaction(async (tx) => {
 
 | 行为 | 说明 |
 |---|---|
-| 事务句柄 | 回调收到 `AsyncTransaction`：`exec`、`all`、`get`、`run`、`transaction`、`model`。通过句柄的操作一定在该事务内执行。 |
-| 连接语义 | 在回调内部 await 的 `db` 级操作会加入已打开的事务，事务身份保存在 `AsyncLocalStorage` 的 id 中。 |
+| 事务句柄 | 回调收到 `AsyncTransaction`：`exec`、`all`、`get`、`run`、`transaction`、`model`。句柄与 `tx.model()` 绑定的模型在所属回调结束后失效。 |
+| 连接语义 | 在回调内 await 的 `db` 级操作使用其所属的事务作用域。回调结束后，从其作用域派生的延迟操作会被拒绝。 |
 | 并发 | 共享该连接的其它流程会排在 FIFO 队列上直到事务结束，因此两个请求不会互相提交或回滚对方的数据。 |
 | 嵌套 | `tx.transaction(async (inner) => …)` 在 worker 中编译为 `SAVEPOINT` / `RELEASE`，与外层事务同命运。 |
 | 重试 | `retry` 会整段重跑事务，使用真正的 `setTimeout` 退避（`50`、`100`、`200`……毫秒），期间派发通道保持空闲。仅重试 SQLITE_BUSY；嵌套事务永不重试。 |
 | 限制 | 在事务回调内调用 `close()` 与 `backup()` 会抛错。没有查询超时或取消：长语句会让它的 Promise 一直挂起。 |
 
+</details>
+
+</details>
+
 ### `AsyncModel`
+
+<details>
+<summary>异步操作类型化模型</summary>
 
 由 `AsyncSqlo#define()` 返回。方法与 `Model` 一一对应，均返回 `Promise`：
 
@@ -2611,7 +3211,12 @@ await users.update({ email: 'b@example.com' }, { id: row.id });
 await users.delete({ id: row.id });
 ```
 
+</details>
+
 ### `AsyncQueryBuilder`
+
+<details>
+<summary>在调用线程组装 SQL，由工作线程执行</summary>
 
 由 `AsyncModel#query()` 返回。链式调用同步执行并在主线程编译 SQL；只有终端调用返回 Promise：
 
@@ -2629,7 +3234,12 @@ const adults = await users.query().where({ email: { notLike: '%@spam.io' } }).or
 const total = await users.query().where({ email: { notLike: '%@spam.io' } }).count();
 ```
 
+</details>
+
 ### `sql`
+
+<details>
+<summary>使用绑定参数组合语句片段</summary>
 
 标签模板，用于构造 `SqlFragment`：插值成为 `?` 占位符并收集到 `params`。`SqlFragment` 会连同自身文本与参数拼接；`Ident` 会被加引号；其它值被绑定。片段是冻结对象。
 
@@ -2652,7 +3262,12 @@ isFragment(frag);                            // true
 
 `Model` 与 `QueryBuilder` 生成的每条语句都经过这套机制：值始终绑定，从不字符串拼接。
 
+</details>
+
 ### `sql.ident(name) => Ident`
+
+<details>
+<summary>将插值内容标记为标识符</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -2661,7 +3276,12 @@ isFragment(frag);                            // true
 **返回** `Ident` —— 冻结；插入到 `sql\`...\`` 时会被加引号。
 **抛出** —— `Error('Invalid identifier: "<name>". Must match /…/')`。
 
+</details>
+
 ### `raw(text, params?) => SqlFragment`
+
+<details>
+<summary>提供 SQL 片段和绑定参数</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -2670,7 +3290,12 @@ isFragment(frag);                            // true
 
 **返回** `SqlFragment` —— `{ text, params }`，冻结；`isFragment()` 可识别。
 
+</details>
+
 ### `quoteIdent(name) => string`
+
+<details>
+<summary>引用单个标识符</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -2679,7 +3304,12 @@ isFragment(frag);                            // true
 **返回** `string` —— 按 `.` 拆分后逐段加双引号（`a.b` → `"a"."b"`）。
 **抛出** —— 出现其它字符时抛 `Error('Invalid SQL identifier: "<name>". …')`。
 
+</details>
+
 ### `quoteTable(ref) => string`
+
+<details>
+<summary>引用可带库名前缀的表名</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -2687,7 +3317,12 @@ isFragment(frag);                            // true
 
 **返回** `string` —— `"table"` 或 `"table" AS "alias"`。
 
+</details>
+
 ### `isFragment(v) => boolean`
+
+<details>
+<summary>识别 SQL 片段</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -2695,7 +3330,12 @@ isFragment(frag);                            // true
 
 **返回** `boolean` —— 对 `sql\`...\`` 或 `raw()` 生成的值返回 `true`。
 
+</details>
+
 ### `isIdent(v) => boolean`
+
+<details>
+<summary>识别标识符包装对象</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -2703,7 +3343,12 @@ isFragment(frag);                            // true
 
 **返回** `boolean` —— 对 `sql.ident()` 生成的值返回 `true`。
 
+</details>
+
 ### `tableDDL(schema) => string`
+
+<details>
+<summary>生成建表语句</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -2728,7 +3373,12 @@ tableDDL({
 // )
 ```
 
+</details>
+
 ### `columnDDL(col, options?) => string`
+
+<details>
+<summary>生成单个字段的定义</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -2745,7 +3395,12 @@ columnDDL({ type: 'TEXT', notNull: true, default: 'draft' });  // TEXT NOT NULL 
 columnDDL({ type: 'INTEGER' }, { omitPrimaryKey: true });      // INTEGER
 ```
 
+</details>
+
 ### `indexDDLs(schema) => string[]`
+
+<details>
+<summary>生成创建索引的语句</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -2765,7 +3420,12 @@ indexDDLs({
 // ['CREATE UNIQUE INDEX IF NOT EXISTS "idx_users_name" ON "users" ("name" DESC)']
 ```
 
+</details>
+
 ### `schemaDiff(from, to) => SchemaDiff`
+
+<details>
+<summary>对比表定义但不执行变更</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -2806,6 +3466,9 @@ const diff = schemaDiff(actual, desired);
 
 #### SQLite 无法就地完成的列与表变更
 
+<details>
+<summary>识别需要重建表的变更</summary>
+
 | 变更 | 输出 |
 |---|---|
 | 新增列：既不是 `PRIMARY KEY` 也不是 `UNIQUE`，不是没有 `default` 的 `NOT NULL`，也没有带非 NULL `default` 的外键 | `ALTER TABLE … ADD COLUMN …;` |
@@ -2822,7 +3485,14 @@ const diff = schemaDiff(actual, desired);
 
 表重建迁移的含义是：用目标定义创建新表，`INSERT INTO new SELECT … FROM old`，`DROP TABLE old`，`ALTER TABLE new RENAME TO old`。
 
+</details>
+
+</details>
+
 ### `generateMigrationSql(from, to, header?) => string`
+
+<details>
+<summary>将表结构差异转换为 SQL 脚本</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -2840,7 +3510,12 @@ const text = generateMigrationSql(actual, desired, '-- 003_add_email.sql');
 // 审查后保存为 migrations/003_add_email.sql，再执行 db.migrate(loadMigrationsSync('./migrations'))
 ```
 
+</details>
+
 ### `reflectTableSchema(exec, table) => TableDef`
+
+<details>
+<summary>读取数据库中的实际表结构</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -2857,7 +3532,12 @@ const actual = reflectTableSchema(db, 'users');
 const auditLogs = reflectTableSchema(db, 'audit.logs');
 ```
 
+</details>
+
 ### `loadTableDefSync(path) => TableDef`
+
+<details>
+<summary>同步读取 JSON 表定义</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -2886,7 +3566,12 @@ users.sync();
 }
 ```
 
+</details>
+
 ### `loadMigrationsSync(dir) => MigrationDef[]`
+
+<details>
+<summary>同步读取迁移文件</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -2901,7 +3586,12 @@ import { loadMigrationsSync } from '@chaeco/sqlo';
 const migrations = loadMigrationsSync('./migrations');
 ```
 
+</details>
+
 ### `loadMigrations(dir) => Promise<MigrationDef[]>`
+
+<details>
+<summary>异步读取迁移文件</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -2918,7 +3608,12 @@ await db.migrate(await loadMigrations('./migrations'));
 await db.close();
 ```
 
+</details>
+
 ### `isBusyError(e) => boolean`
+
+<details>
+<summary>识别数据库繁忙错误</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -2939,7 +3634,12 @@ try {
 }
 ```
 
+</details>
+
 ### `isConstraintError(e) => boolean`
+
+<details>
+<summary>识别违反约束的错误</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -2960,7 +3660,12 @@ try {
 }
 ```
 
+</details>
+
 ### `SQLITE`
+
+<details>
+<summary>用于错误分类的 SQLite 结果码</summary>
 
 | 常量 | 值 | 含义 |
 |---|---|---|
@@ -2980,7 +3685,12 @@ SQLITE.BUSY;       // 5
 SQLITE.CONSTRAINT; // 19
 ```
 
+</details>
+
 ### 类型
+
+<details>
+<summary>导出接口与类型推导</summary>
 
 全部导出类型。均为类型导出（`import type { … } from '@chaeco/sqlo'`）。
 
@@ -3022,90 +3732,150 @@ SQLITE.CONSTRAINT; // 19
 
 `journalMode` 选项接受 `'DELETE'`、`'TRUNCATE'`、`'PERSIST'`、`'MEMORY'`、`'WAL'`、`'OFF'` 六个字面量；`dist/index.d.ts` 中声明的 `SqliteJournalMode` 别名不在包的导出列表内，请直接写联合类型或字符串字面量。
 
+</details>
+
+</details>
+
 ## 行为
+
+<details>
+<summary>运行时行为与并发语义</summary>
 
 这里记录无法从签名直接看出的语义，按主题分组，每条都指向实现位置。
 
 ### 外键与约束
 
+<details>
+<summary>约束生效条件与警告</summary>
+
 | 行为 | 实际语义 | 源码 |
 |---|---|---|
 | 外键默认开启 | `enableForeignKeyConstraints` 默认 `true` 并传给 `DatabaseSync` 构造函数，因此 `ON DELETE` / `ON UPDATE` 会生效。在关闭外键的连接上声明 `references` 时，`define()` 会发出一次 `SQLO_FOREIGN_KEYS_DISABLED` 警告，除此之外不做改动。 | `src/core/sqlo.ts:709`、`src/core/sqlo.ts:717` |
 
+</details>
+
 ### `WITHOUT ROWID` 与复合主键
+
+<details>
+<summary>插入后如何定位记录</summary>
 
 | 行为 | 实际语义 | 源码 |
 |---|---|---|
 | `WITHOUT ROWID` 约束 | 要求至少一个主键列（`Error('Table "<t>": WITHOUT ROWID requires a PRIMARY KEY.')`），在校验阶段与 `columnDDL`/`tableDDL` 阶段都禁止 `AUTOINCREMENT`，并以 `WITHOUT ROWID[, STRICT]` 的形式输出在右括号之后。 | `src/schema/validate.ts:174`、`src/schema/ddl.ts:158`、`src/schema/ddl.ts:202` |
 | 复合主键 | 多于一个 `primaryKey` 字段时省略列级子句，改为一条表级 `PRIMARY KEY ("a", "b")`。`findById()` 拒绝猜测。 | `src/schema/ddl.ts:156`、`src/model/model.ts:243` |
 
+</details>
+
 ### 显式 DDL 与 schema 状态
+
+<details>
+<summary>定义模型与同步表结构的区别</summary>
 
 | 行为 | 实际语义 | 源码 |
 |---|---|---|
-| 仅显式 DDL | `define()` 从不接触数据库。`sync()` / `syncAll()` 生成 `CREATE TABLE IF NOT EXISTS` + `CREATE INDEX IF NOT EXISTS`；`migrate()` 执行给定的 SQL。任何 diff 都不会被自动应用。 | `src/model/model.ts:149`、`src/core/sqlo.ts:768`、`src/schema/diff.ts:4` |
-| 索引名按 schema 唯一 | `define()` 按 schema 记录索引名，两个表声明同一名称时抛错，因为 `CREATE INDEX IF NOT EXISTS` 会静默跳过第二个索引。 | `src/core/sqlo.ts:730` |
+| 仅显式 DDL | `define()` 从不接触数据库。`sync()` / `syncAll()` 生成 `CREATE TABLE IF NOT EXISTS` + `CREATE INDEX IF NOT EXISTS`；`migrate()` 执行给定的 SQL。任何 diff 都不会被自动应用。 | `src/model/model.ts:149`、`src/core/sqlo.ts:749`、`src/schema/diff.ts:4` |
+| 索引名按 schema 唯一 | `Sqlo.define()` 和 `AsyncSqlo.define()` 都拒绝同一连接、同一 schema 内跨表重名的索引，名称不区分大小写。失败的定义不占用名称，不同附加库可重用同名索引。 | `src/schema/validate.ts` |
 | `column.comment` 无效力 | 仅供文档：不进 DDL、不进 `schemaDiff` 的比较键、无法从数据库读取。 | `src/schema/types.ts:61`、`src/schema/diff.ts:96` |
 
+</details>
+
 ### 查询构造
+
+<details>
+<summary>SQL 的生成和执行时机</summary>
 
 | 行为 | 实际语义 | 源码 |
 |---|---|---|
 | WHERE 安全网 | 没有任何有效操作符的对象、未知操作符、元素个数不对的 `between`、或非普通对象值都会抛错。空的 `in` / 数组条件编译为 `0`（不匹配行），空的 `notIn` 编译为 `1`（匹配所有行），而不是生成非法 SQL。 | `src/query/query-builder.ts:571`、`src/query/query-builder.ts:592` |
 | AND/OR 优先级 | 条件组按从左到右合并；操作符变化时，只有已累积的子句是复合的才加括号。调用方片段在包含顶层 `AND`/`OR` 时加括号，检测是结构化的（跳过引号、方括号与圆括号）。 | `src/query/query-builder.ts:459`、`src/query/query-builder.ts:648` |
 
+</details>
+
 ### 模型写入
+
+<details>
+<summary>写入行为与限制</summary>
 
 | 行为 | 实际语义 | 源码 |
 |---|---|---|
 | `update()` / `delete()` 必须有 WHERE | 先编译条件；空子句会抛错，而不是生成全表语句。`deleteAll()` 是显式的全表逃生舱。 | `src/model/model.ts:303`、`src/model/model.ts:325`、`src/model/model.ts:343` |
 | 插入用第二条语句取回行 | rowid 表使用 `run().lastInsertRowid`，`WITHOUT ROWID` 表使用主键列。刻意不用 `INSERT … RETURNING`，因为它返回 `AFTER` 触发器之前的值。 | `src/model/model.ts:85`、`src/model/model.ts:161` |
 
+</details>
+
 ### 事务与锁竞争
+
+<details>
+<summary>事务等待、回滚和重试的条件</summary>
 
 | 行为 | 实际语义 | 源码 |
 |---|---|---|
 | 事务形态 | 顶层 `BEGIN` / `COMMIT` / `ROLLBACK`；嵌套 `SAVEPOINT "sqlo_sp_<depth>"` / `RELEASE`，嵌套回滚失败时也会释放保存点，长事务不会无限累积。`COMMIT` 失败会触发 `ROLLBACK` 并恢复深度，连接不会停在孤立事务里。 | `src/core/sqlo.ts:543`、`src/core/sqlo.ts:579` |
 | 锁竞争重试 | `transaction(fn, { retry })` 在 SQLITE_BUSY 时从新的 `BEGIN` 重跑，退避为 `50 * 2 ** (n - 1)` 毫秒，通过 `Atomics.wait`（阻塞线程）。其它错误立即传播；嵌套 SAVEPOINT 事务永不重试；最多重跑 `retry` 次。 | `src/core/sqlo.ts:511`、`src/core/sqlo.ts:533` |
-| 异步重试 | 算术相同，但等待是 `setTimeout` 的 Promise，退避期间派发通道保持空闲。 | `src/async/async.ts:591` |
+| 异步重试 | 算术相同，但等待是 `setTimeout` 的 Promise，退避期间派发通道保持空闲。 | `src/async/async.ts:594` |
 | 异步回调被拒绝 | 同步 `transaction()` 的回调返回 thenable 时抛 `TypeError`，因为回调会在事务提交之后才继续。 | `src/core/sqlo.ts:563` |
-| 事务内 `close()` | 抛错，避免外层 `transaction()` 误以为还能在重新打开的连接上提交。仅取值的 getter 与语句辅助函数同样会先检查连接状态。 | `src/core/sqlo.ts:899`、`src/core/sqlo.ts:960` |
+| 事务内 `close()` | 抛错，避免外层 `transaction()` 误以为还能在重新打开的连接上提交。仅取值的 getter 与语句辅助函数同样会先检查连接状态。 | `src/core/sqlo.ts:880`、`src/core/sqlo.ts:941` |
+
+</details>
 
 ### 单连接语义
+
+<details>
+<summary>调用线程上的执行方式</summary>
 
 | 行为 | 实际语义 | 源码 |
 |---|---|---|
 | 每进程一个同步连接 | 每条语句、`busy_timeout` 等待与重试退避都跑在调用线程上。同一进程内两个连接争抢写锁时，持锁方无法在另一方等待期间提交，等待只能到期。跨进程竞争不受影响。 | `src/core/sqlo.ts:191`、`src/core/sqlo.ts:538` |
-| 行规范化 | `node:sqlite` 返回无原型对象；`all` / `get` / `prepare().all()` 会复制为普通对象，因此展开、`JSON.stringify` 与深比较行为正常。`db.raw()` 返回原始对象。 | `src/core/sqlo.ts:1090` |
+| 行规范化 | `node:sqlite` 返回无原型对象；`all` / `get` / `prepare().all()` 会复制为普通对象，因此展开、`JSON.stringify` 与深比较行为正常。`db.raw()` 返回原始对象。 | `src/core/sqlo.ts:1071` |
 | boolean 绑定 | 同步层与 worker 层都把 `true`/`false` 转成 `1`/`0`；`node:sqlite` 不接受 boolean。读回时为 `number`。 | `src/core/bind.ts:11`、`src/async/async-worker.ts:122` |
 | `journalMode` 仅在设置时应用 | 只有显式传入选项才执行 PRAGMA，因为日志模式持久化在文件中：已是 WAL 的数据库只有显式传 `'DELETE'` 才会切回。 | `src/core/sqlo.ts:203`、`src/core/sqlo.ts:239` |
 
+</details>
+
 ### 预编译语句缓存
+
+<details>
+<summary>缓存复用、淘汰和失效</summary>
 
 | 行为 | 实际语义 | 源码 |
 |---|---|---|
-| 预编译语句缓存 | 每连接一份，键为精确的 SQL 文本，删除+重插维护 LRU 顺序，上限由 `statementCache` 决定（默认 128；`0` 关闭缓存但仍会预编译）。当 `exec()` / `run()` 看到表、索引、视图、触发器或虚拟表的 `CREATE`/`ALTER`/`DROP`，或 `VACUUM`/`ATTACH`/`DETACH` 时清空；`attach()`、`detach()`、每次迁移、`open()`/`close()` 之后也会清空。 | `src/core/sqlo.ts:979`、`src/core/sqlo.ts:1087` |
-| 通过 `raw()` 执行 DDL 与缓存 | `db.raw()` 返回驱动对象，其 DDL 不会被上述检测发现；请自行调用 `clearStatementCache()`。 | `src/core/sqlo.ts:254`、`src/core/sqlo.ts:920` |
+| 预编译语句缓存 | 每连接一份，键为精确的 SQL 文本，删除+重插维护 LRU 顺序，上限由 `statementCache` 决定（默认 128；`0` 关闭缓存但仍会预编译）。当 `exec()` / `run()` 看到表、索引、视图、触发器或虚拟表的 `CREATE`/`ALTER`/`DROP`，或 `VACUUM`/`ATTACH`/`DETACH` 时清空；`attach()`、`detach()`、每次迁移、`open()`/`close()` 之后也会清空。 | `src/core/sqlo.ts:960`、`src/core/sqlo.ts:1068` |
+| 通过 `raw()` 执行 DDL 与缓存 | `db.raw()` 返回驱动对象，其 DDL 不会被上述检测发现；请自行调用 `clearStatementCache()`。 | `src/core/sqlo.ts:254`、`src/core/sqlo.ts:901` |
+
+</details>
 
 ### 迁移
 
+<details>
+<summary>记录已执行的变更</summary>
+
 | 行为 | 实际语义 | 源码 |
 |---|---|---|
-| 迁移记账 | 每个 schema 一张 `_sqlo_migrations(name, applied_at, checksum)`；每个迁移一个 `BEGIN IMMEDIATE`；已应用集合在事务内重新读取；校验和为 `sha256(name \0 up \0 down)`；只有 up。 | `src/migration/migration.ts:43`、`src/core/sqlo.ts:838`、`src/migration/migration.ts:97` |
-| 迁移失败报告 | 任何失败都包装成 `Error('Migration "<name>" failed (<scope>).', { cause })`；原始错误（包括异步 `up()` 的 `TypeError`）在 `cause` 中。 | `src/core/sqlo.ts:848`、`src/core/sqlo.ts:1061` |
-| `migrationStatus()` 只读 | 版本表只会由 `migrate()` 创建；表不存在时状态返回 `appliedAt: null`。 | `src/core/sqlo.ts:883` |
+| 迁移记账 | 每个 schema 一张 `_sqlo_migrations(name, applied_at, checksum)`；每个迁移一个 `BEGIN IMMEDIATE`；已应用集合在事务内重新读取；校验和为 `sha256(name \0 up \0 down)`；只有 up。 | `src/migration/migration.ts:43`、`src/core/sqlo.ts:819`、`src/migration/migration.ts:97` |
+| 迁移失败报告 | 任何失败都包装成 `Error('Migration "<name>" failed (<scope>).', { cause })`；原始错误（包括异步 `up()` 的 `TypeError`）在 `cause` 中。 | `src/core/sqlo.ts:829`、`src/core/sqlo.ts:1042` |
+| `migrationStatus()` 只读 | 版本表只会由 `migrate()` 创建；表不存在时状态返回 `appliedAt: null`。 | `src/core/sqlo.ts:864` |
+
+</details>
 
 ### 异步与多租户隔离
 
+<details>
+<summary>工作线程与租户连接的边界</summary>
+
 | 行为 | 实际语义 | 源码 |
 |---|---|---|
-| 异步 worker 归属 | 每个 `AsyncSqlo` 一个 worker，各自持有 `DatabaseSync`、语句缓存与事务深度。普通操作在 FIFO 通道上串行；事务打开期间，只有来自该事务 `AsyncLocalStorage` 上下文的调用才会绕过通道。worker 死亡后每次调用都拒绝，不会挂起。 | `src/async/async.ts:389`、`src/async/async.ts:406` |
-| 异步事务隔离 | 共享连接的并发流程绝不会加入已打开的事务，而是排队等待。事务身份是数字 id，泄漏到回调之后的续体也无法加入下一个事务。 | `src/async/async.ts:583`、`src/async/async.ts:607` |
+| 异步 worker 归属 | 每个 `AsyncSqlo` 一个 worker，各自持有 `DatabaseSync`、语句缓存与事务深度。普通操作在 FIFO 通道上串行；事务打开期间，只有来自该事务 `AsyncLocalStorage` 上下文的调用才会绕过通道。worker 死亡后每次调用都拒绝，不会挂起。 | `src/async/async.ts:390`、`src/async/async.ts:407` |
+| 异步事务隔离 | 共享连接的并发流程绝不会加入已打开的事务，而是排队等待。每项嵌套事务或迁移必须等待完成后再使用外层作用域。子作用域运行期间，外层操作及并行的同级操作会被拒绝。如果回调返回时子作用域仍在运行，Sqlo 会先等其结束，再回滚外层作用域。 | `src/async/async.ts` |
 | 租户隔离 | `MultiSqlo` 校验 `userId`，拒绝包含分隔符或 `..` 的文件名，拒绝两个用户映射到同一文件，并覆盖调用方传入的 `path`。基础迁移在首次访问时执行且幂等。 | `src/core/multi-sqlo.ts:104`、`src/core/multi-sqlo.ts:169` |
 | 租户淘汰 | 达到 `maxOpen`（默认 100）时，最久未使用的连接会在新连接打开前被关闭并移除；`closeAll()` 会保留关闭失败的连接，便于调用方重试。 | `src/core/multi-sqlo.ts:151`、`src/core/multi-sqlo.ts:219` |
 | 附加库的硬限制 | 附加属于 SQLite 自身机制：默认构建最多 10 个附加库（`SQLITE_MAX_ATTACHED`），`REFERENCES` 不能指向另一个库（解析期报错），原子性按文件而非跨文件保证。 | `src/core/sqlo.ts:644`、`src/core/sqlo.ts:668` |
 
+</details>
+
 ### 日志
+
+<details>
+<summary>配置和读取运行事件</summary>
 
 | 行为 | 实际语义 | 源码 |
 |---|---|---|
@@ -3126,18 +3896,25 @@ db.all('SELECT * FROM users WHERE email = ?', 'a@b.c');
 // onLog 收到 { event: 'query', sql: 'SELECT ...', params: ['a@b.c'], durationMs: 0.3, ... }
 ```
 
+</details>
+
+</details>
+
 ## 错误
+
+<details>
+<summary>错误消息、原因与处理方式</summary>
 
 `Sqlo` 不新增自己的错误码：消息就是契约，`node:sqlite` 的错误保留其 `errcode` / `errstr`，可用 `isBusyError` / `isConstraintError` 分类。
 
 | 报错 / 消息 | 触发条件 | 处理方式 |
 |---|---|---|
 | `ERR_SQLITE_ERROR`（附带 `errcode`、`errstr`） | `node:sqlite` 抛出的任何 SQLite 失败：语法错误、约束、锁、I/O。 | 用 `isConstraintError` / `isBusyError` 分支，或对照 `SQLITE` 读 `errcode`。依据：`src/core/error.ts:13`。 |
-| `Invalid journalMode: "<value>". Expected one of: DELETE, TRUNCATE, PERSIST, MEMORY, WAL, OFF.` | `journalMode` 不在六个模式内。 | 传入列出的模式，或省略该选项。依据：`src/core/sqlo.ts:184`、`src/async/async.ts:230`。 |
+| `Invalid journalMode: "<value>". Expected one of: DELETE, TRUNCATE, PERSIST, MEMORY, WAL, OFF.` | `journalMode` 不在六个模式内。 | 传入列出的模式，或省略该选项。依据：`src/core/sqlo.ts:184`、`src/async/async.ts:231`。 |
 | `Invalid busyTimeout: <value>. Expected an integer >= 0.` | `busyTimeout` 不是非负整数。 | 传 `0` 表示快速失败，或传正整数。依据：`src/core/sqlo.ts:192`。 |
 | `Invalid statementCache: <value>. Expected an integer >= 0.` | `statementCache` 不是非负整数。 | 传 `0` 关闭缓存。依据：`src/core/sqlo.ts:197`。 |
 | `Invalid schema for table "<name>":` + 缩进列表 | `validateSchema` 报错：缺少 `type`、类型名不安全、`autoIncrement` 用法错误、`WITHOUT ROWID` 没有主键、`STRICT` 使用了不允许的类型、`references` 标识符或动作非法、`DEFAULT`/`CHECK`/索引 `WHERE` 携带绑定参数、索引重复或为空声明。 | 修正 schema；列表会指出出问题的列或索引。依据：`src/schema/validate.ts:66`、`src/core/sqlo.ts:705`。 |
-| `Index name "<name>" is already used by table "<owner>" in schema "<schema>". …` | 同一连接上的两个表在同一 schema 声明了同名索引。 | 改名；SQLite 的索引名按 schema 唯一。依据：`src/core/sqlo.ts:737`。 |
+| `Index name "<name>" is already used by table "<owner>" in schema "<schema>". …` | 同一连接上的两个表在同一 schema 声明了同名索引。 | 改名；SQLite 的索引名按 schema 唯一。依据：`src/schema/validate.ts`。 |
 | `Invalid/unsafe column type: "<type>". …` | 类型包含字母/数字/空格/可选数字长度之外的字符，或包含约束关键字。 | 使用普通类型名。依据：`src/schema/validate.ts:54`、`src/schema/ddl.ts:78`。 |
 | `AUTOINCREMENT requires a single-column INTEGER PRIMARY KEY.` | `columnDDL` 收到 `autoIncrement` 但没有 `INTEGER` 主键。 | 使用 `{ type: 'INTEGER', primaryKey: true, autoIncrement: true }`。依据：`src/schema/ddl.ts:91`。 |
 | `Column "<col>": AUTOINCREMENT is not allowed in a WITHOUT ROWID table.` | `WITHOUT ROWID` 与 `autoIncrement` 同时使用。 | 去掉其中一个。依据：`src/schema/ddl.ts:161`、`src/schema/validate.ts:111`。 |
@@ -3157,31 +3934,36 @@ db.all('SELECT * FROM users WHERE email = ?', 'a@b.c');
 | `Cannot resolve row after insert on WITHOUT ROWID table "<table>": primary key column "<pk>" was not provided in insert data.` | 向 `WITHOUT ROWID` 表插入时缺少主键列。 | 提供全部主键列。依据：`src/model/model.ts:97`。 |
 | `Table "<table>" has no primary key column defined. Use findOne() instead.` / `Table "<table>" has a composite primary key (<cols>). Use findOne({ ... }) with all key columns instead.` | 对无法用单个值定位的表调用 `findById()`。 | 使用 `findOne({ … })`。依据：`src/model/model.ts:239`、`src/model/model.ts:246`。 |
 | `insertMany: chunkSize must be a positive integer, got <value>.` | `chunkSize` 不是 `>= 1` 的整数。 | 省略它（单事务），或传正整数。依据：`src/model/model.ts:200`。 |
-| `Database is closed.` / `Database connection is not open.` | 在 `close()` 之后发语句，或连接被 `raw()` 关闭。 | 调用 `db.open()` 或新建 `Sqlo`。依据：`src/core/sqlo.ts:961`。 |
-| `Cannot close the database inside a transaction — commit or roll back first.` | 事务打开时调用 `close()`。 | 先结束事务。依据：`src/core/sqlo.ts:903`。 |
+| `Database is closed.` / `Database connection is not open.` | 在 `close()` 之后发语句，或连接被 `raw()` 关闭。 | 调用 `db.open()` 或新建 `Sqlo`。依据：`src/core/sqlo.ts:942`。 |
+| `Cannot close the database inside a transaction — commit or roll back first.` | 事务打开时调用 `close()`。 | 先结束事务。依据：`src/core/sqlo.ts:884`。 |
 | `backup() cannot run inside a transaction — SQLite cannot VACUUM inside a transaction.` | 事务内调用 `backup()`。 | 移到事务之外。依据：`src/core/sqlo.ts:343`。 |
 | `Sqlo.transaction() received an async callback (returned a Promise). …` | 同步 `transaction()` 的回调返回 thenable。 | 使用 `AsyncSqlo.transaction()`，或改用同步回调。依据：`src/core/sqlo.ts:567`。 |
 | `Invalid table name "<name>": expected "table" or "schema.table".` | `tableExists()` 收到两个以上点号的名称。 | 传 `"table"` 或 `"schema.table"`。依据：`src/core/sqlo.ts:318`。 |
 | `Invalid database name: "<name>". ATTACH requires a plain name without dots.` | `attach()` 的 schema 名含点号。 | 使用 `'audit'` 这类普通名称。依据：`src/core/sqlo.ts:650`。 |
-| `Every migration must have a non-empty name.` / `Duplicate migration name: "<name>".` | 数组中存在空名迁移，或两个迁移同名。 | 为每个迁移取唯一且非空的名称。依据：`src/core/sqlo.ts:799`、`src/core/sqlo.ts:802`。 |
-| `Migration "<name>" changed after it was applied (checksum mismatch). Applied migrations must stay immutable.` | 已应用迁移的 `name`/`up`/`down` 文本被修改。 | 撤销修改，改为新增一个迁移。依据：`src/core/sqlo.ts:820`、`src/core/sqlo.ts:754`。 |
-| `Migration "<name>" failed (transaction rolled back).` / `… (rolled back to savepoint).` / `Migration "<name>" failed. DB has been rolled back.` | 迁移 SQL 或 `up()` 抛错。原始错误在 `cause` 中。 | 修正迁移；之前的迁移保持已应用。依据：`src/core/sqlo.ts:848`、`src/async/async.ts:779`。 |
-| `Migration "<name>" returned a Promise from an async up(). …` | 同步 `migrate()` 收到异步 `up()`。通过 `cause` 访问。 | 使用同步 `up()`，或 `AsyncSqlo.migrate()`。依据：`src/core/sqlo.ts:1061`。 |
+| `Every migration must have a non-empty name.` / `Duplicate migration name: "<name>".` | 数组中存在空名迁移，或两个迁移同名。 | 为每个迁移取唯一且非空的名称。依据：`src/core/sqlo.ts:780`、`src/core/sqlo.ts:783`。 |
+| `Migration "<name>" changed after it was applied (checksum mismatch). Applied migrations must stay immutable.` | 已应用迁移的 `name`/`up`/`down` 文本被修改。 | 撤销修改，改为新增一个迁移。依据：`src/core/sqlo.ts:801`、`src/core/sqlo.ts:735`。 |
+| `Migration "<name>" failed (transaction rolled back).` / `… (rolled back to savepoint).` / `Migration "<name>" failed. DB has been rolled back.` | 迁移 SQL 或 `up()` 抛错。原始错误在 `cause` 中。 | 修正迁移；之前的迁移保持已应用。依据：`src/core/sqlo.ts:829`、`src/async/async.ts:782`。 |
+| `Migration "<name>" returned a Promise from an async up(). …` | 同步 `migrate()` 收到异步 `up()`。通过 `cause` 访问。 | 使用同步 `up()`，或 `AsyncSqlo.migrate()`。依据：`src/core/sqlo.ts:1042`。 |
 | `Cannot load .mjs migration synchronously: "<file>". …` / `Cannot load ESM migration "<file>" synchronously. …` | `loadMigrationsSync` 遇到 `.mjs`，或遇到 ESM / 含顶层 await 的 `.js`/`.cjs`。 | 使用 `loadMigrations()`。依据：`src/migration/migration.ts:148`、`src/migration/migration.ts:162`。 |
 | `Failed to parse table definition JSON "<path>": <reason>` / `Table definition JSON "<path>" must contain a single object, got <kind>.` / `Invalid table definition "<path>":` + 列表 | `loadTableDefSync` 解析或校验失败。 | 修正 JSON；校验错误会指出列或索引。依据：`src/schema/json.ts:43`、`src/schema/json.ts:47`、`src/schema/json.ts:54`。 |
 | `Table "<table>" does not exist.` | `reflectTableSchema()` 查询不存在的表。 | 检查名称，或先用 `db.tableExists()`。依据：`src/schema/reflect.ts:94`。 |
 | `Invalid SQL identifier: "<name>". …` / `Invalid identifier: "<name>". …` | `quoteIdent` / `sql.ident` 收到 `/^[A-Za-z_][A-Za-z0-9_$]*(\.[A-Za-z_][A-Za-z0-9_$]*)*$/` 之外的字符。 | 传普通标识符；值请改用绑定参数。依据：`src/query/sql.ts:33`、`src/query/sql.ts:146`。 |
 | `sql`...` must be used as a tagged template literal, not a function call.` | 以 `sql('…')` 形式调用 `sql`。 | 使用 `` sql`…` ``。依据：`src/query/sql.ts:96`。 |
 | `Invalid userId: "<id>". Must match /^[A-Za-z0-9][A-Za-z0-9._-]*$/ …` / `fileName() for "<id>" must be a plain file name, got "<name>".` / `fileName() maps both "<a>" and "<b>" to "<file>" — each tenant must have its own database file.` / `Invalid maxOpen: <n>. Expected a positive integer or Infinity.` | `MultiSqlo` 的输入校验。 | 修正租户 id、`fileName` 策略或 `maxOpen`。依据：`src/core/multi-sqlo.ts:106`、`src/core/multi-sqlo.ts:133`、`src/core/multi-sqlo.ts:139`、`src/core/multi-sqlo.ts:89`。 |
-| `AsyncSqlo worker exited unexpectedly (code <n>). Create a new AsyncSqlo instance.` / `AsyncSqlo worker has exited. Create a new AsyncSqlo instance to continue.` / `AsyncSqlo worker was terminated. Create a new AsyncSqlo instance.` | worker 线程退出或被终止。 | 新建 `AsyncSqlo`；之后每次调用都会拒绝。依据：`src/async/async.ts:317`、`src/async/async.ts:318`、`src/async/async.ts:916`。 |
+| `AsyncSqlo worker exited unexpectedly (code <n>). Create a new AsyncSqlo instance.` / `AsyncSqlo worker has exited. Create a new AsyncSqlo instance to continue.` / `AsyncSqlo worker was terminated. Create a new AsyncSqlo instance.` | worker 线程退出或被终止。 | 新建 `AsyncSqlo`；之后每次调用都会拒绝。依据：`src/async/async.ts:318`、`src/async/async.ts:319`、`src/async/async.ts:919`。 |
 | 警告 `SQLO_SCHEMA_WARNING`：`Column "<col>" has a non-standard type "<type>". …` | `define()` 接受了映射集合之外的类型。 | 若是有意为之：类型会原样输出；否则修正拼写。依据：`src/schema/validate.ts:99`、`src/core/sqlo.ts:711`。 |
 | 警告 `SQLO_FOREIGN_KEYS_DISABLED` | 在 `enableForeignKeyConstraints: false` 的连接上声明了 `references`。 | 打开外键约束，或接受动作不生效。依据：`src/core/sqlo.ts:718`。 |
 
+</details>
+
 ## 兼容性
+
+<details>
+<summary>平台与版本限制</summary>
 
 | 项目 | 取值 | 说明 |
 |---|---|---|
-| Node.js | `>= 22.5.0` | 即 `node:sqlite` 引入的版本；由 `package.json` 的 `engines` 声明。Node 将该模块标记为实验性；在仍需要开关的版本上以 `--experimental-sqlite` 运行。 |
+| Node.js | 22.x 从 22.18.0 起，或 24.4.0 及以上 | 依赖原生连接状态和整数、约束选项；不支持 Node 23 或 24.0–24.3。无需 SQLite 实验标志。 |
 | 测试矩阵 | Node 22 与 24 跑 Ubuntu；Node 24 跑 macOS 与 Windows | 完整套件跑在 Ubuntu 上。 |
 | 模块体系 | 仅 ESM | `"type": "module"`，单一入口。使用 `import { Sqlo } from '@chaeco/sqlo'`。 |
 | 运行时依赖 | 无 | 仅使用 `node:sqlite`、`node:worker_threads`、`node:async_hooks`、`node:fs`、`node:path`、`node:crypto`、`node:url`。 |
@@ -3207,21 +3989,33 @@ db.all('SELECT * FROM users WHERE email = ?', 'a@b.c');
 | `journalMode` 默认不应用 | 已知限制 | 日志模式持久化在数据库文件中；需要变更时必须显式传选项。 |
 | 列类型名原样输出 | 已知限制 | 非标准名称按类型亲和性处理，会触发 `SQLO_SCHEMA_WARNING`，在 TypeScript 中按 `string` 处理。 |
 
+</details>
+
 ## 文档
+
+<details>
+<summary>参考文档与可运行示例</summary>
 
 | 文件 | 内容 |
 |---|---|
 | [README.md](README.md) | 英文主文档：安装、快速开始、完整 API、行为、错误与兼容性。 |
 | [README.zh-CN.md](README.zh-CN.md) | 本文件，上述文档的简体中文版。 |
 | [CHANGELOG.md](CHANGELOG.md) | 版本记录，每个版本一条。 |
-| [AGENTS.md](AGENTS.md) | 面向 agent 与贡献者的指南：路径地图、构建与测试命令、约定、坑点与验证清单。 |
+| [AGENTS.md](AGENTS.md) | 贡献规则与提交前检查要求。 |
 | [llms.txt](llms.txt) | 给 LLM 上下文的紧凑机器可读包概览与 API 速查。 |
 | [llms-full.txt](llms-full.txt) | `llms.txt`、`AGENTS.md`、两份 README 与示例的单文件汇编，由 `npm run docs:llms` 生成。 |
 | [examples/basic/README.md](examples/basic/README.md) | 可运行的端到端示例：迁移、schema DSL、CRUD、联表、事务、`ATTACH`、`MultiSqlo`、备份。 |
 
+</details>
+
 ## 许可证
 
+<details>
+<summary>授权条款</summary>
+
 MIT，完整文本见 [LICENSE](./LICENSE)。
+
+</details>
 
 
 # ===== FILE: examples/basic/README.md =====
@@ -3230,7 +4024,30 @@ MIT，完整文本见 [LICENSE](./LICENSE)。
 
 一个可运行的示例程序，覆盖 `@chaeco/sqlo` 的公开接口：SQL 文件迁移、schema 定义与类型推导、CRUD、查询构造器、联表查询、事务、JSON 表结构、schema 差异分析与内省、多数据库（`ATTACH`）、多租户（`MultiSqlo`）、生产能力（错误分类、事务重试、在线备份）以及 raw 逃生舱。
 
+<details open>
+<summary><strong>架构图 · 基础示例的数据流</strong></summary>
+
+```mermaid
+flowchart TD
+    App["src/index.ts"] --> Main["Sqlo 内存库"]
+    Migrations["migrations 目录中的 SQL"] -->|db.migrate| Main
+    Tags["src/tags.json"] -->|定义并同步 tags 表| Main
+    Main --> Demo["模型读写、联表查询和事务"]
+    Main -->|ATTACH| Audit["审计库 audit.db"]
+    App --> Pool["MultiSqlo"]
+    Pool --> Tenants["alice 和 bob 的独立租户库"]
+    App --> Prod["文件库 prod.db"]
+    Prod -->|备份| Backup["backup.db"]
+```
+
+主流程在内存中运行。示例另用临时文件演示三种不同的关系：同一连接附加审计库、不同租户使用独立数据库，以及从文件库生成可单独打开的备份。
+
+</details>
+
 ## 目录结构
+
+<details>
+<summary>示例入口、表定义和迁移文件</summary>
 
 ```text
 examples/basic/
@@ -3243,7 +4060,14 @@ examples/basic/
 └── tsconfig.json
 ```
 
+</details>
+
 ## 运行
+
+<details open>
+<summary>构建本地库并运行示例</summary>
+
+从 `examples/basic/` 目录开始：
 
 ```sh
 # 1. 在仓库根目录构建库本体（示例通过 file:../.. 引用 dist/）
@@ -3259,7 +4083,12 @@ npm start
 
 `npm start` 先执行 `tsc -p tsconfig.json`，再用 `node dist/index.js` 运行编译产物。
 
+</details>
+
 ## 覆盖的接口
+
+<details>
+<summary>示例步骤和对应 API</summary>
 
 | 章节 | 内容 | 涉及的 API |
 |---|---|---|
@@ -3278,13 +4107,23 @@ npm start
 | 7g | 生产能力：错误分类、事务重试、连接内省、在线备份 | `isBusyError`、`isConstraintError`、`db.transaction({ retry })`、`db.version`、`db.tableExists`、`db.databaseList`、`db.backup` |
 | 8 | raw 逃生舱 | `db.raw()` |
 
+</details>
+
 ## 运行环境
 
+<details>
+<summary>Node.js 版本、内存库与临时文件</summary>
+
 - 主流程使用内存数据库（`:memory:`），进程结束即销毁。
-- 附加库与 `MultiSqlo` 的租户库使用系统临时目录中的文件，程序结束前会清理。
-- 需要 Node.js >= 22.5.0（`node:sqlite`），与主包要求一致。
+- 附加库、租户库、文件库与备份共用本次运行新建的临时目录，正常运行完成后删除该目录。
+- 需要 Node.js 22.x（从 22.18.0 起）或 24.4.0 及以上，无需 SQLite 实验标志，与主包要求一致。
+
+</details>
 
 ## 对应主 README 章节
+
+<details>
+<summary>按主题查阅主文档</summary>
 
 | 主题 | 章节 |
 |---|---|
@@ -3298,3 +4137,5 @@ npm start
 | 多租户 | [API](../../README.md#api) 中的 `MultiSqlo` |
 | 错误处理 | [Errors](../../README.md#errors) |
 | 行为与并发语义 | [Behavior](../../README.md#behavior) |
+
+</details>

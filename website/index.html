@@ -4,11 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Sqlo — 零依赖 · 类型优先 · SQLite-only ORM</title>
-  <meta name="description" content="Sqlo：基于 Node.js 内置 node:sqlite 的轻量 ORM。零第三方原生依赖、纯对象 schema 驱动类型推导、全参数绑定、显式 DDL。" />
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230b0f14'/%3E%3Ctext x='16' y='23' font-family='monospace' font-size='19' font-weight='700' fill='%2322d3ee' text-anchor='middle'%3E%26gt;_%3C/text%3E%3C/svg%3E" />
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet" />
+  <meta name="description" content="Sqlo：基于 Node.js 内置 node:sqlite 的轻量 ORM。零第三方原生依赖、纯对象 schema 驱动类型推导、查询值参数绑定、显式 DDL。" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23102821'/%3E%3Ctext x='16' y='23' font-family='monospace' font-size='19' font-weight='700' fill='%237cebb1' text-anchor='middle'%3E%26gt;_%3C/text%3E%3C/svg%3E" />
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
@@ -25,16 +22,21 @@
     <div class="nav__inner">
       <a class="brand" href="#top">
         <span class="brand__mark" aria-hidden="true">&gt;_</span>
-        <span class="brand__name">sqlo</span>
+        <span class="brand__org">Chaeco /</span> <span class="brand__name">sqlo</span>
       </a>
       <nav class="nav__links" aria-label="页面导航">
-        <a href="#why">为什么</a>
+        <a href="#why">选用</a>
         <a href="#architecture">架构</a>
         <a href="#demo">用法</a>
         <a href="#honest">边界</a>
         <a href="#install">安装</a>
       </nav>
-      <a class="btn btn--solid nav__cta" href="#install">开始使用</a>
+      <div class="nav__tools">
+        <a href="https://github.com/chaeco/sqlo/blob/main/README.zh-CN.md">文档</a>
+        <a href="https://github.com/chaeco/sqlo">GitHub</a>
+        <a class="nav__lang" href="https://github.com/chaeco/sqlo#readme" hreflang="en" aria-label="English README on GitHub" title="English README on GitHub">EN docs ↗</a>
+        <button type="button" data-theme-toggle>浅色</button>
+      </div>
     </div>
   </header>
 
@@ -44,21 +46,20 @@
     <section class="hero" id="top">
       <div class="hero__inner">
         <div class="hero__copy">
-          <p class="eyebrow reveal">Node.js 内置 SQLite，无编译，无 postinstall</p>
+          <p class="eyebrow">Node.js · 内置 node:sqlite</p>
           <h1 class="hero__title">
-            <span class="line"><span class="word">零依赖</span></span>
-            <span class="line"><span class="word">类型优先</span></span>
-            <span class="line"><span class="word accent">的 SQLite ORM</span></span>
+            <span class="line"><span class="word">一份表定义，</span></span>
+            <span class="line"><span class="word accent">推导读写类型。</span></span>
           </h1>
-          <p class="hero__lead reveal">Sqlo 是建立在 <code>node:sqlite</code> 之上的薄封装：一个普通对象 schema 推导全部类型，每一条生成的 SQL 都参数绑定，DDL 只通过显式 <code>sync()</code> 与 <code>migrate()</code> 执行。</p>
-          <div class="hero__actions reveal">
-            <a class="btn btn--solid" href="#install">npm install @chaeco/sqlo</a>
-            <a class="btn btn--ghost" href="#demo">看用法 ↓</a>
+          <p class="hero__lead">用 Node.js 内置的 SQLite 和普通对象定义表，获得插入、更新和查询的类型提示。何时建表、何时迁移，由你决定。</p>
+          <div class="hero__actions">
+            <a class="btn btn--solid" href="#install">安装 sqlo ↓</a>
+            <a class="btn btn--ghost" href="#demo">查看代码</a>
           </div>
         </div>
 
         <!-- 活终端：Sqlo 查询 → 参数绑定 SQL → 结果 -->
-        <div class="terminal reveal" aria-label="Sqlo 查询演示终端">
+        <div class="terminal" aria-label="Sqlo 查询演示终端">
           <div class="terminal__bar">
             <span class="terminal__dot" aria-hidden="true"></span>
             <span class="terminal__dot" aria-hidden="true"></span>
@@ -75,20 +76,19 @@
               <div class="terminal__row"><span class="tok-comment">-- 查询结果</span></div>
               <div class="terminal__row terminal__result" id="termResult"></div>
             </div>
-            <div class="terminal__caret" id="terminalCaret" aria-hidden="true">█</div>
+            <div class="terminal__controls">
+              <span data-position aria-live="polite"></span>
+              <button type="button" data-next>下个示例 →</button>
+            </div>
           </div>
         </div>
-      </div>
-      <div class="hero__scroll-hint" aria-hidden="true">
-        <span>向下滚动</span>
-        <span class="hero__scroll-line"></span>
       </div>
     </section>
 
     <script type="application/json" id="terminalSteps">
     [
       {
-        "code": "const adults = users\n  .query()\n  .where({ age: { gte: 18 } })\n  .orderBy('age', 'DESC')\n  .all();",
+        "code": "const adults = users\n  .query()\n  .where(age: { gte: 18 })\n  .orderBy('age', 'DESC')\n  .all();",
         "sql":    "SELECT * FROM \"users\" WHERE \"age\" >= ? ORDER BY \"age\" DESC",
         "params": "[18]",
         "result": "[\n  { id: 3, name: \"carol\", age: 35 },\n  { id: 1, name: \"alice\", age: 30 },\n  { id: 4, name: \"dave\", age: 21 }\n]"
@@ -112,7 +112,7 @@
     <section class="facts" aria-label="Sqlo 关键事实">
       <div class="facts__inner">
         <div class="fact">
-          <span class="fact__value" data-count="0">0</span>
+          <span class="fact__value">0</span>
           <span class="fact__label">第三方原生依赖</span>
         </div>
         <div class="fact">
@@ -120,12 +120,12 @@
           <span class="fact__label">内置模块 node:sqlite</span>
         </div>
         <div class="fact">
-          <span class="fact__value fact__value--mono">≥22.5</span>
-          <span class="fact__label">Node 版本要求</span>
+          <span class="fact__value fact__value--mono">22.18+ / 24.4+</span>
+          <span class="fact__label">22.x 或 24.4 及以上</span>
         </div>
         <div class="fact">
-          <span class="fact__value fact__value--mono">100%</span>
-          <span class="fact__label">生成的 SQL 参数绑定</span>
+          <span class="fact__value fact__value--mono">128</span>
+          <span class="fact__label">默认语句缓存容量</span>
         </div>
       </div>
     </section>
@@ -134,11 +134,11 @@
     <section class="why section" id="why">
       <div class="section__head">
         <p class="eyebrow">为什么是 Sqlo</p>
-        <h2 class="section__title">只做一件事，做得很薄。</h2>
+        <h2 class="section__title">从表定义到查询结果。</h2>
         <p class="section__sub">不引入 better-sqlite3，不搬运 WASM。用 Node 自带的东西，把类型和安全交给类型系统与参数绑定。</p>
       </div>
       <div class="why__grid">
-        <article class="card reveal">
+        <article class="card">
           <div class="card__icon" aria-hidden="true">→</div>
           <h3 class="card__title">Schema 即类型</h3>
           <p class="card__body">一个普通对象定义表结构，<code>RowOf</code> / <code>InsertOf</code> / <code>PatchOf</code> 自动推导实体、插入与更新类型。没有装饰器，没有模型类。</p>
@@ -146,7 +146,7 @@
 <span class="tok-var">const</span> users = db.define({ name: <span class="tok-str">'users'</span>, columns: { … } });
 <span class="tok-var">const</span> u = users.insert({ … }); <span class="tok-comment">// 完整类型推导</span></code></pre>
         </article>
-        <article class="card reveal">
+        <article class="card">
           <div class="card__icon" aria-hidden="true">?</div>
           <h3 class="card__title">参数绑定是默认</h3>
           <p class="card__body">生成的每一句 SQL 都用 <code>?</code> 占位符收集参数，值绝不拼接进字符串。注入不是一条可达的路径。</p>
@@ -156,7 +156,7 @@ users.query()
   .all();
 <span class="tok-comment">// … WHERE "age" >= ?   params: [18]</span></code></pre>
         </article>
-        <article class="card reveal">
+        <article class="card">
           <div class="card__icon" aria-hidden="true">!</div>
           <h3 class="card__title">DDL 显式，迁移诚实</h3>
           <p class="card__body">表只由 <code>sync()</code> 或 SQL 文件迁移创建，永不自动建表、永不自动应用 diff。SQLite 的 ALTER 限制被如实对待。</p>
@@ -172,17 +172,23 @@ users.query()
     <section class="arch section" id="architecture">
       <div class="section__head">
         <p class="eyebrow">架构</p>
-        <h2 class="section__title">薄到只有一层，诚实到看得见每一层。</h2>
-        <p class="section__sub">Sqlo 不隐藏任何东西：你在 Schema、Model 与查询构造器之上写代码，下面就是 node:sqlite 的同步内核。数据如何流动，一眼可见。</p>
+        <h2 class="section__title">SQL 在哪里编译，又在哪里执行？</h2>
+        <p class="section__sub">模型和查询构造器在调用线程生成 SQL。Sqlo 直接执行；AsyncSqlo 把语句发给拥有独立连接的工作线程。</p>
       </div>
 
       <!-- ── 架构分层图 ────────────────────────────────────── -->
-      <div class="arch__figure reveal">
-        <h3 class="arch__fig-title">分层设计 <span class="arch__tag">animated</span></h3>
+      <div class="arch__figure">
+        <h3 class="arch__fig-title">分层设计</h3>
+        <ol class="arch__steps">
+          <li><strong>应用</strong>TypeScript / JavaScript</li>
+          <li><strong>Sqlo</strong>从表定义推导读写类型，构造查询或生成迁移语句。</li>
+          <li><strong>node:sqlite</strong>在调用线程或工作线程的独立连接中执行。</li>
+        </ol>
+        <div class="arch__viewport" tabindex="0">
         <svg class="arch__svg" viewBox="0 0 900 430" role="img" aria-label="Sqlo 分层架构图">
           <defs>
             <marker id="arch-arrow" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
-              <polygon points="0 0, 10 3.5, 0 7" fill="#22d3ee" />
+              <polygon points="0 0, 10 3.5, 0 7" fill="var(--accent-data)" />
             </marker>
           </defs>
 
@@ -198,69 +204,78 @@ users.query()
 
           <!-- 第 1 层：你的应用 -->
           <g class="arch-layer">
-            <rect x="150" y="40" width="600" height="52" rx="10" fill="rgba(30,41,59,0.5)" stroke="#94a3b8" stroke-width="1.5" />
-            <text x="450" y="63" fill="#e6edf3" font-family="JetBrains Mono, monospace" font-size="13" font-weight="600" text-anchor="middle">你的应用</text>
-            <text x="450" y="80" fill="#8b98a5" font-family="JetBrains Mono, monospace" font-size="9" text-anchor="middle">TypeScript / JavaScript</text>
+            <rect x="150" y="40" width="600" height="52" rx="10" fill="var(--bg-raised)" stroke="var(--text-dim)" stroke-width="1.5" />
+            <text x="450" y="63" fill="var(--text)" font-family="JetBrains Mono, monospace" font-size="13" font-weight="600" text-anchor="middle">你的应用</text>
+            <text x="450" y="80" fill="var(--text-dim)" font-family="JetBrains Mono, monospace" font-size="9" text-anchor="middle">TypeScript / JavaScript</text>
           </g>
 
           <!-- 第 2 层：Sqlo ORM -->
           <g class="arch-layer arch-layer--orm">
-            <rect x="90" y="142" width="720" height="120" rx="12" fill="rgba(8,51,68,0.35)" stroke="#22d3ee" stroke-width="1.5" stroke-dasharray="6,4" />
-            <text x="450" y="162" fill="#22d3ee" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600" text-anchor="middle">Sqlo ORM</text>
+            <rect x="90" y="142" width="720" height="120" rx="12" fill="var(--bg-raised)" stroke="var(--accent-data)" stroke-width="1.5" stroke-dasharray="6,4" />
+            <text x="450" y="162" fill="var(--accent-data)" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600" text-anchor="middle">Sqlo ORM</text>
 
             <!-- Schema 类型系统 -->
             <g class="arch-module">
-              <rect x="120" y="176" width="196" height="66" rx="8" fill="rgba(8,51,68,0.55)" stroke="#22d3ee" stroke-width="1.5" />
-              <text x="218" y="197" fill="#e6edf3" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600" text-anchor="middle">Schema → 类型</text>
-              <text x="218" y="214" fill="#8b98a5" font-family="JetBrains Mono, monospace" font-size="9" text-anchor="middle">define() · RowOf / InsertOf</text>
-              <text x="218" y="230" fill="#5c6a78" font-family="JetBrains Mono, monospace" font-size="8" text-anchor="middle">类型推导</text>
+              <rect x="120" y="176" width="196" height="66" rx="8" fill="var(--bg-raised)" stroke="var(--accent-data)" stroke-width="1.5" />
+              <text x="218" y="197" fill="var(--text)" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600" text-anchor="middle">Schema → 类型</text>
+              <text x="218" y="214" fill="var(--text-dim)" font-family="JetBrains Mono, monospace" font-size="9" text-anchor="middle">RowOf / InsertOf</text>
+              <text x="218" y="230" fill="var(--text-dim)" font-family="JetBrains Mono, monospace" font-size="8" text-anchor="middle">类型推导</text>
             </g>
 
             <!-- Model / QueryBuilder -->
             <g class="arch-module">
-              <rect x="352" y="176" width="196" height="66" rx="8" fill="rgba(8,51,68,0.55)" stroke="#22d3ee" stroke-width="1.5" />
-              <text x="450" y="197" fill="#e6edf3" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600" text-anchor="middle">Model / QueryBuilder</text>
-              <text x="450" y="214" fill="#8b98a5" font-family="JetBrains Mono, monospace" font-size="9" text-anchor="middle">insert() · .query().where()</text>
-              <text x="450" y="230" fill="#5c6a78" font-family="JetBrains Mono, monospace" font-size="8" text-anchor="middle">全参数绑定 · 语句缓存</text>
+              <rect x="352" y="176" width="196" height="66" rx="8" fill="var(--bg-raised)" stroke="var(--accent-data)" stroke-width="1.5" />
+              <text x="450" y="197" fill="var(--text)" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600" text-anchor="middle">Model / QueryBuilder</text>
+              <text x="450" y="214" fill="var(--text-dim)" font-family="JetBrains Mono, monospace" font-size="9" text-anchor="middle">insert() · query()</text>
+              <text x="450" y="230" fill="var(--text-dim)" font-family="JetBrains Mono, monospace" font-size="8" text-anchor="middle">全参数绑定 · 语句缓存</text>
             </g>
 
             <!-- Migrations -->
             <g class="arch-module">
-              <rect x="584" y="176" width="196" height="66" rx="8" fill="rgba(8,51,68,0.55)" stroke="#22d3ee" stroke-width="1.5" />
-              <text x="682" y="197" fill="#e6edf3" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600" text-anchor="middle">Migrations</text>
-              <text x="682" y="214" fill="#8b98a5" font-family="JetBrains Mono, monospace" font-size="9" text-anchor="middle">migrate() · SQL 文件</text>
-              <text x="682" y="230" fill="#5c6a78" font-family="JetBrains Mono, monospace" font-size="8" text-anchor="middle">版本表 · 不自动应用 diff</text>
+              <rect x="584" y="176" width="196" height="66" rx="8" fill="var(--bg-raised)" stroke="var(--accent-data)" stroke-width="1.5" />
+              <text x="682" y="197" fill="var(--text)" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600" text-anchor="middle">Migrations</text>
+              <text x="682" y="214" fill="var(--text-dim)" font-family="JetBrains Mono, monospace" font-size="9" text-anchor="middle">migrate() · SQL 文件</text>
+              <text x="682" y="230" fill="var(--text-dim)" font-family="JetBrains Mono, monospace" font-size="8" text-anchor="middle">版本表 · 不自动应用 diff</text>
             </g>
           </g>
 
           <!-- 第 3 层：node:sqlite 内核 -->
           <g class="arch-layer arch-layer--core">
-            <rect x="150" y="310" width="600" height="56" rx="10" fill="rgba(120,53,15,0.25)" stroke="#f59e0b" stroke-width="1.5" />
-            <text x="450" y="333" fill="#e6edf3" font-family="JetBrains Mono, monospace" font-size="13" font-weight="600" text-anchor="middle">node:sqlite</text>
-            <text x="450" y="350" fill="#8b98a5" font-family="JetBrains Mono, monospace" font-size="9" text-anchor="middle">DatabaseSync · 同步内核 · 零第三方原生依赖</text>
+            <rect x="150" y="310" width="600" height="56" rx="10" fill="var(--bg-raised)" stroke="var(--accent-act)" stroke-width="1.5" />
+            <text x="450" y="333" fill="var(--text)" font-family="JetBrains Mono, monospace" font-size="13" font-weight="600" text-anchor="middle">node:sqlite</text>
+            <text x="450" y="350" fill="var(--text-dim)" font-family="JetBrains Mono, monospace" font-size="9" text-anchor="middle">DatabaseSync · 同步内核 · 零第三方原生依赖</text>
           </g>
 
           <!-- 图例 -->
           <g class="arch-legend">
-            <circle cx="170" cy="392" r="5" fill="none" stroke="#22d3ee" stroke-width="1.5" />
-            <text x="182" y="396" fill="#8b98a5" font-family="JetBrains Mono, monospace" font-size="9">Sqlo ORM 边界</text>
-            <line x1="272" y1="392" x2="306" y2="392" stroke="#22d3ee" stroke-width="2" stroke-dasharray="6,4" />
-            <text x="314" y="396" fill="#8b98a5" font-family="JetBrains Mono, monospace" font-size="9">数据流动</text>
-            <circle cx="452" cy="392" r="5" fill="rgba(120,53,15,0.5)" stroke="#f59e0b" stroke-width="1.5" />
-            <text x="464" y="396" fill="#8b98a5" font-family="JetBrains Mono, monospace" font-size="9">node:sqlite 内核</text>
-            <circle cx="640" cy="392" r="5" fill="none" stroke="#94a3b8" stroke-width="1.5" />
-            <text x="652" y="396" fill="#8b98a5" font-family="JetBrains Mono, monospace" font-size="9">应用层</text>
+            <circle cx="170" cy="392" r="5" fill="none" stroke="var(--accent-data)" stroke-width="1.5" />
+            <text x="182" y="396" fill="var(--text-dim)" font-family="JetBrains Mono, monospace" font-size="9">Sqlo ORM 边界</text>
+            <line x1="272" y1="392" x2="306" y2="392" stroke="var(--accent-data)" stroke-width="2" stroke-dasharray="6,4" />
+            <text x="314" y="396" fill="var(--text-dim)" font-family="JetBrains Mono, monospace" font-size="9">数据流动</text>
+            <circle cx="452" cy="392" r="5" fill="var(--bg-raised)" stroke="var(--accent-act)" stroke-width="1.5" />
+            <text x="464" y="396" fill="var(--text-dim)" font-family="JetBrains Mono, monospace" font-size="9">node:sqlite 内核</text>
+            <circle cx="640" cy="392" r="5" fill="none" stroke="var(--text-dim)" stroke-width="1.5" />
+            <text x="652" y="396" fill="var(--text-dim)" font-family="JetBrains Mono, monospace" font-size="9">应用层</text>
           </g>
         </svg>
+        </div>
       </div>
 
       <!-- ── 查询流程动画图 ───────────────────────────────── -->
-      <div class="arch__figure reveal">
-        <h3 class="arch__fig-title">一条查询的生命周期 <span class="arch__tag">animated</span></h3>
-        <svg class="arch__svg" viewBox="0 0 900 260" role="img" aria-label="Sqlo 查询流程动画图">
+      <div class="arch__figure">
+        <h3 class="arch__fig-title">一条查询的生命周期</h3>
+        <ol class="arch__steps">
+          <li><strong>定义</strong>用 define() 得到用户模型。</li>
+          <li><strong>筛选</strong>用 where() 指定年龄不小于 18。</li>
+          <li><strong>编译</strong><code>"age" &gt;= ?</code>，参数为 <code>[18]</code>。</li>
+          <li><strong>执行</strong>DatabaseSync 执行绑定后的语句。</li>
+          <li><strong>结果</strong>读取普通对象数组。</li>
+        </ol>
+        <div class="arch__viewport" tabindex="0">
+        <svg class="arch__svg" viewBox="0 0 900 260" role="img" aria-label="Sqlo 查询流程图">
           <defs>
             <marker id="flow-arrow" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
-              <polygon points="0 0, 10 3.5, 0 7" fill="#22d3ee" />
+              <polygon points="0 0, 10 3.5, 0 7" fill="var(--accent-data)" />
             </marker>
           </defs>
 
@@ -272,55 +287,51 @@ users.query()
             <line x1="768" y1="104" x2="822" y2="104" class="flow-line" marker-end="url(#flow-arrow)" />
           </g>
 
-          <!-- 流动数据点：沿路径穿越 -->
-          <circle r="6" fill="#22d3ee">
-            <animateMotion dur="6s" repeatCount="indefinite" keyPoints="0;1;0" keyTimes="0;0.5;1" calcMode="linear"
-              path="M 90,104 L 240,104 L 430,104 L 620,104 L 810,104 L 840,104" />
-          </circle>
 
           <!-- 步骤 1：define -->
           <g class="flow-step">
-            <rect x="30" y="70" width="168" height="68" rx="10" fill="rgba(8,51,68,0.55)" stroke="#22d3ee" stroke-width="1.5" />
-            <text x="114" y="95" fill="#e6edf3" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600" text-anchor="middle">define(schema)</text>
-            <text x="114" y="112" fill="#8b98a5" font-family="JetBrains Mono, monospace" font-size="8" text-anchor="middle">普通对象表定义</text>
-            <text x="114" y="127" fill="#5c6a78" font-family="JetBrains Mono, monospace" font-size="8" text-anchor="middle">推导全部类型</text>
+            <rect x="30" y="70" width="168" height="68" rx="10" fill="var(--bg-raised)" stroke="var(--accent-data)" stroke-width="1.5" />
+            <text x="114" y="95" fill="var(--text)" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600" text-anchor="middle">define(schema)</text>
+            <text x="114" y="112" fill="var(--text-dim)" font-family="JetBrains Mono, monospace" font-size="8" text-anchor="middle">普通对象表定义</text>
+            <text x="114" y="127" fill="var(--text-dim)" font-family="JetBrains Mono, monospace" font-size="8" text-anchor="middle">推导全部类型</text>
           </g>
 
           <!-- 步骤 2：query -->
           <g class="flow-step">
-            <rect x="252" y="70" width="136" height="68" rx="10" fill="rgba(8,51,68,0.55)" stroke="#22d3ee" stroke-width="1.5" />
-            <text x="320" y="95" fill="#e6edf3" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600" text-anchor="middle">.query().where()</text>
-            <text x="320" y="112" fill="#8b98a5" font-family="JetBrains Mono, monospace" font-size="8" text-anchor="middle">流式构造条件</text>
-            <text x="320" y="127" fill="#5c6a78" font-family="JetBrains Mono, monospace" font-size="8" text-anchor="middle">{ age: { gte: 18 } }</text>
+            <rect x="252" y="70" width="136" height="68" rx="10" fill="var(--bg-raised)" stroke="var(--accent-data)" stroke-width="1.5" />
+            <text x="320" y="95" fill="var(--text)" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600" text-anchor="middle">.query().where()</text>
+            <text x="320" y="112" fill="var(--text-dim)" font-family="JetBrains Mono, monospace" font-size="8" text-anchor="middle">流式构造条件</text>
+            <text x="320" y="127" fill="var(--text-dim)" font-family="JetBrains Mono, monospace" font-size="8" text-anchor="middle">{ age: { gte: 18 } }</text>
           </g>
 
           <!-- 步骤 3：参数绑定 -->
           <g class="flow-step">
-            <rect x="442" y="70" width="136" height="68" rx="10" fill="rgba(8,51,68,0.55)" stroke="#f59e0b" stroke-width="1.5" />
-            <text x="510" y="95" fill="#e6edf3" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600" text-anchor="middle">参数绑定 SQL</text>
-            <text x="510" y="112" fill="#8b98a5" font-family="JetBrains Mono, monospace" font-size="8" text-anchor="middle">"age" &gt;= ?</text>
-            <text x="510" y="127" fill="#f59e0b" font-family="JetBrains Mono, monospace" font-size="8" text-anchor="middle">params: [18]</text>
+            <rect x="442" y="70" width="136" height="68" rx="10" fill="var(--bg-raised)" stroke="var(--accent-act)" stroke-width="1.5" />
+            <text x="510" y="95" fill="var(--text)" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600" text-anchor="middle">参数绑定 SQL</text>
+            <text x="510" y="112" fill="var(--text-dim)" font-family="JetBrains Mono, monospace" font-size="8" text-anchor="middle">"age" &gt;= ?</text>
+            <text x="510" y="127" fill="var(--accent-act)" font-family="JetBrains Mono, monospace" font-size="8" text-anchor="middle">params: [18]</text>
           </g>
 
           <!-- 步骤 4：node:sqlite -->
           <g class="flow-step">
-            <rect x="632" y="70" width="136" height="68" rx="10" fill="rgba(120,53,15,0.3)" stroke="#f59e0b" stroke-width="1.5" />
-            <text x="700" y="95" fill="#e6edf3" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600" text-anchor="middle">node:sqlite</text>
-            <text x="700" y="112" fill="#8b98a5" font-family="JetBrains Mono, monospace" font-size="8" text-anchor="middle">DatabaseSync 执行</text>
-            <text x="700" y="127" fill="#5c6a78" font-family="JetBrains Mono, monospace" font-size="8" text-anchor="middle">同步内核 · 单写者</text>
+            <rect x="632" y="70" width="136" height="68" rx="10" fill="var(--bg-raised)" stroke="var(--accent-act)" stroke-width="1.5" />
+            <text x="700" y="95" fill="var(--text)" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600" text-anchor="middle">node:sqlite</text>
+            <text x="700" y="112" fill="var(--text-dim)" font-family="JetBrains Mono, monospace" font-size="8" text-anchor="middle">DatabaseSync 执行</text>
+            <text x="700" y="127" fill="var(--text-dim)" font-family="JetBrains Mono, monospace" font-size="8" text-anchor="middle">同步内核 · 单写者</text>
           </g>
 
           <!-- 步骤 5：结果 -->
           <g class="flow-step">
-            <rect x="832" y="70" width="54" height="68" rx="10" fill="rgba(52,211,153,0.2)" stroke="#34d399" stroke-width="1.5" />
-            <text x="859" y="98" fill="#34d399" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600" text-anchor="middle">结果</text>
-            <text x="859" y="116" fill="#8b98a5" font-family="JetBrains Mono, monospace" font-size="7" text-anchor="middle">Row[]</text>
+            <rect x="832" y="70" width="54" height="68" rx="10" fill="var(--bg-raised)" stroke="var(--ok)" stroke-width="1.5" />
+            <text x="859" y="98" fill="var(--ok)" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600" text-anchor="middle">结果</text>
+            <text x="859" y="116" fill="var(--text-dim)" font-family="JetBrains Mono, monospace" font-size="7" text-anchor="middle">Row[]</text>
           </g>
 
           <!-- 底部标注：归一化 -->
-          <text x="859" y="190" fill="#5c6a78" font-family="JetBrains Mono, monospace" font-size="8" text-anchor="middle">行归一化</text>
-          <text x="859" y="202" fill="#3d4a58" font-family="JetBrains Mono, monospace" font-size="7" text-anchor="middle">null-proto → plain object</text>
+          <text x="810" y="190" fill="var(--text-dim)" font-family="JetBrains Mono, monospace" font-size="8" text-anchor="middle">行归一化</text>
+          <text x="810" y="202" fill="var(--text-dim)" font-family="JetBrains Mono, monospace" font-size="7" text-anchor="middle">null-proto → plain object</text>
         </svg>
+        </div>
       </div>
     </section>
 
@@ -418,21 +429,21 @@ users.sync(); <span class="tok-comment">// 显式建表 —— 绝不自动</spa
         <h2 class="section__title">知道它不做什么，比知道它做什么更重要。</h2>
       </div>
       <div class="honest__grid">
-        <div class="honest__item reveal">
+        <div class="honest__item">
           <h3>同步优先，异步如实</h3>
           <p>同步 API 是默认且从不隐藏。可选的 <code>AsyncSqlo</code> 用 worker 线程避免事件循环阻塞，但底层 SQLite 仍是同步、单写者——不假装并发。</p>
         </div>
-        <div class="honest__item reveal">
+        <div class="honest__item">
           <h3>仅 SQLite</h3>
           <p>没有跨数据库抽象层，不模拟 SQLite 不具备的能力。换个库就是换一个工具，而不是一层适配器。</p>
         </div>
-        <div class="honest__item reveal">
+        <div class="honest__item">
           <h3>显式迁移</h3>
           <p>SQLite 的 ALTER TABLE 支持有限。Sqlo 用 SQL 文件迁移 + 版本表，从不自动应用 diff——因为自动应用 diff 有数据丢失的风险。</p>
         </div>
-        <div class="honest__item reveal">
-          <h3>最小范围</h3>
-          <p>Schema、模型、查询构造器、类型映射、迁移，以及一个小小、可关闭的预编译语句缓存。没有连接池、没有事件钩子。少即是稳定。</p>
+        <div class="honest__item">
+          <h3>连接与缓存</h3>
+          <p>每条连接独立缓存预编译语句。MultiSqlo 按租户复用不同连接；达到上限时，它会关闭最久未使用的连接。</p>
         </div>
       </div>
     </section>
@@ -442,8 +453,8 @@ users.sync(); <span class="tok-comment">// 显式建表 —— 绝不自动</spa
       <div class="cta__box">
         <p class="eyebrow">开始使用</p>
         <h2 class="cta__title">一个内置模块，零安装负担。</h2>
-        <pre class="cta__cmd"><code>$ npm install @chaeco/sqlo</code><span class="cta__cursor" aria-hidden="true"></span></pre>
-        <p class="cta__note">Node.js ≥ 22.5.0 · 无 postinstall · 无编译步骤 · MIT</p>
+        <pre class="cta__cmd"><code>npm install @chaeco/sqlo</code></pre>
+        <p class="cta__note">v0.9.0 · Node 22.x（22.18 起）或 24.4.0 及以上 · 无 postinstall · 无编译步骤 · MIT</p>
         <div class="cta__actions">
           <a class="btn btn--solid" href="https://github.com/chaeco/sqlo" target="_blank" rel="noopener">GitHub →</a>
           <a class="btn btn--ghost" href="https://github.com/chaeco/sqlo#readme" target="_blank" rel="noopener">阅读文档</a>

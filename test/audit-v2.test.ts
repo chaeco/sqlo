@@ -263,6 +263,48 @@ describe('Schema: index namespace, defaults, migrations', () => {
     db.close();
   });
 
+  it('reserves index names only after the entire definition succeeds', () => {
+    const db = new Sqlo(':memory:');
+    const columns = { id: { type: 'INTEGER' } } as const;
+    const used = { name: 'idx_used', columns: ['id'] };
+    const free = { name: 'idx_free', columns: ['id'] };
+    try {
+      db.define({ name: 'first', columns, indexes: [used] });
+      assert.throws(
+        () => db.define({ name: 'second', columns, indexes: [free, used] }),
+        /already used by table "first"/,
+      );
+      db.define({ name: 'third', columns, indexes: [free] });
+      db.syncAll();
+      assert.equal(db.get<{ tbl_name: string }>(
+        "SELECT tbl_name FROM sqlite_master WHERE name = 'idx_free'",
+      )?.tbl_name, 'third');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('treats index names as case-insensitive within each schema', () => {
+    const db = new Sqlo(':memory:');
+    const columns = { id: { type: 'INTEGER' } } as const;
+    const lower = { name: 'idx_name', columns: ['id'] };
+    const upper = { name: 'IDX_NAME', columns: ['id'] };
+    try {
+      assert.throws(
+        () => db.define({ name: 'first', columns, indexes: [lower, upper] }),
+        /Duplicate index name/,
+      );
+      db.define({ name: 'first', columns, indexes: [lower] });
+      db.define({ name: 'main.FIRST', columns, indexes: [upper] });
+      assert.throws(
+        () => db.define({ name: 'MAIN.second', columns, indexes: [upper] }),
+        /already used by table/,
+      );
+    } finally {
+      db.close();
+    }
+  });
+
   it('allows re-defining the same table with the same index name', () => {
     const db = new Sqlo(':memory:');
     const schema = {

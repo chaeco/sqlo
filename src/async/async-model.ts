@@ -76,7 +76,9 @@ export interface AsyncExecutor {
  * ```
  *
  * Nested transactions are available via `tx.transaction(...)` and use
- * SAVEPOINT / RELEASE in the worker.
+ * SAVEPOINT / RELEASE in the worker. Handles and their bound models are only
+ * usable during their callback. Use the innermost handle while a nested
+ * callback runs, and await siblings sequentially.
  */
 export interface AsyncTransaction extends AsyncExecutor {
   /**

@@ -5,16 +5,31 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [0.8.2] - 2026-12-11
+## [0.9.0] - 2026-12-19
+
+### Changed
+
+- **Runtime compatibility:** use Node 22.18.0 or newer within 22.x, or Node 24.4.0 or later. Node 23 and Node 24.0–24.3 are unsupported. Previously declared Node 22.5 could not honor the same native connection, integer and constraint semantics. Upgrade Node before installing; no data migration is needed.
+- **运行环境：** 最低版本收紧；请先升级 Node，再升级 Sqlo。以前仅因内置 SQLite 可导入而声明支持，不能保证外键、双引号或 64 位整数行为。
+
+This release fixes attached-schema indexes and worker transaction lifetimes. Await nested transactions sequentially and discard their handles after their callbacks. No schema or stored-data migration is required.
 
 ### Fixed
+
+- Published JavaScript source maps now embed the actual TypeScript sources, not intermediate JavaScript labeled as TypeScript; both entry points are checked during the build.
+
+- 同步和异步模型共用按 schema 区分的索引名检查，识别仅大小写不同的冲突。定义失败不再占用索引名。
+- 为附加库建索引时把 schema 名放在索引名前，修复模型同步和差异迁移产生的 SQLite 语法错误。
+- 基础示例在正常完成后清理本次创建的数据库与备份临时目录。
+- 异步事务的句柄与已绑定模型在回调结束后失效；拒绝彼此重叠的同级保存点以及子作用域运行时的外层操作，避免回滚到错误的保存点。
+- 并发调用 AsyncSqlo.close() 共享同一个完成 Promise，关闭请求发出后不再接收新的外部工作。
+- CI 对 Node 22.18.0 和 24.4.0 分别运行 SQLite 契约检查，并验证不支持的旧版本在打开数据库之前明确失败。
+
 
 - **重复的 `run` 查询日志** — 0.8.1 的缓存失效修复在 `Sqlo#run()` 中留下了
   重复的 `#log` 调用；开启 `onLog` 时同一条 `run` 语句会收到两次事件。已移除，
   日志计数与 0.8.0 一致。
-- **npm 包误带测试产物** — `files` 增加 `!dist/test`；发布包从 33 个文件
-  （约 932KB unpacked）降到 9 个文件（约 690KB unpacked），不再把 `dist/test`
-  发给使用者。
+- **npm 包误带测试产物** — 发布包保留运行时、类型声明及文档，通过 `!dist/test` 排除编译测试。
 
 ## [0.8.1] - 2026-12-11
 

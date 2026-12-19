@@ -151,10 +151,11 @@ function validateSchema(schema) {
             if (!PLAIN_IDENT_RE.test(idx.name)) {
                 errors.push(`Invalid index name: "${idx.name}". Use a plain SQL identifier.`);
             }
-            if (idxNames.has(idx.name)) {
+            const key = idx.name.toLowerCase();
+            if (idxNames.has(key)) {
                 errors.push(`Duplicate index name: "${idx.name}".`);
             }
-            idxNames.add(idx.name);
+            idxNames.add(key);
             if (idx.columns.length === 0) {
                 errors.push(`Index "${idx.name}" has no columns.`);
             }
@@ -179,6 +180,31 @@ function validateSchema(schema) {
         }
     }
     return { errors, warnings };
+}
+/**
+ * SQLite silently skips CREATE INDEX IF NOT EXISTS when another table in
+ * the schema already owns the name. Check every declaration before changing
+ * the connection's registry: failed definitions must not reserve any names.
+ * Validated identifiers are ASCII, so folding case matches SQLite here.
+ */
+function registerIndexes(schema, owners) {
+    if (!schema.indexes?.length)
+        return;
+    const dot = schema.name.indexOf('.');
+    const namespace = dot < 0 ? 'main' : schema.name.slice(0, dot);
+    const table = schema.name.slice(dot + 1).toLowerCase();
+    const keys = schema.indexes.map(({ name }) => {
+        const key = `${namespace}.${name}`.toLowerCase();
+        const owner = owners.get(key);
+        if (owner !== undefined && owner.slice(owner.indexOf('.') + 1).toLowerCase() !== table) {
+            throw new Error(`Index name "${name}" is already used by table "${owner}" in schema ` +
+                `"${namespace}". SQLite index names are per-schema — reusing one ` +
+                'would silently skip creating the second index.');
+        }
+        return key;
+    });
+    for (const key of keys)
+        owners.set(key, schema.name);
 }
 
 /**
@@ -512,6 +538,10 @@ function tableDDL(schema) {
 function indexDDLs(schema) {
     if (!schema.indexes || schema.indexes.length === 0)
         return [];
+    // SQLite qualifies the index, not the table, in CREATE INDEX statements.
+    const dot = schema.name.indexOf('.');
+    const prefix = schema.name.slice(0, dot + 1);
+    const table = quoteIdent(schema.name.slice(dot + 1));
     return schema.indexes.map((idx) => {
         const colList = idx.columns.map((c) => {
             if (typeof c === 'string')
@@ -525,7 +555,7 @@ function indexDDLs(schema) {
             return `${quoteIdent(c.name)}${dir ? ` ${dir}` : ''}`;
         }).join(', ');
         const unique = idx.unique ? 'UNIQUE ' : '';
-        let sql = `CREATE ${unique}INDEX IF NOT EXISTS ${quoteIdent(idx.name)} ON ${quoteIdent(schema.name)} (${colList})`;
+        let sql = `CREATE ${unique}INDEX IF NOT EXISTS ${quoteIdent(prefix + idx.name)} ON ${table} (${colList})`;
         if (idx.where) {
             const predicate = toFragment(idx.where);
             if (predicate.params.length > 0) {
@@ -1778,6 +1808,13 @@ function toBindables(params) {
 const JOURNAL_MODES = new Set([
     'DELETE', 'TRUNCATE', 'PERSIST', 'MEMORY', 'WAL', 'OFF',
 ]);
+/** Older SQLite bindings silently ignored constructor options such as readBigInts. */
+function assertSqliteRuntime() {
+    const [major = 0, minor = 0] = process.versions.node.split('.').map(Number);
+    if (major === 22 && minor >= 18 || major === 24 && minor >= 4 || major > 24)
+        return;
+    throw new Error(`Unsupported Node.js ${process.versions.node}: Sqlo requires Node 22.x from 22.18.0, or 24.4.0 and later.`);
+}
 /** Narrow an unknown value to a supported journal mode. */
 function isSqliteJournalMode(value) {
     return typeof value === 'string' && JOURNAL_MODES.has(value);
@@ -1823,6 +1860,7 @@ class Sqlo {
      * ```
      */
     constructor(options = {}) {
+        assertSqliteRuntime();
         const opts = typeof options === 'string' ? { path: options } : { ...options };
         const path = opts.path ?? ':memory:';
         if (opts.journalMode !== undefined && !isSqliteJournalMode(opts.journalMode)) {
@@ -2304,24 +2342,7 @@ class Sqlo {
                 'foreign key enforcement disabled (enableForeignKeyConstraints: false). ' +
                 'ON DELETE / ON UPDATE actions will NOT fire. Enable the option to enforce them.', { code: 'SQLO_FOREIGN_KEYS_DISABLED' });
         }
-        // SQLite index names live in a schema-wide namespace. Two tables that
-        // declare the same index name would compile to `CREATE INDEX IF NOT
-        // EXISTS` and the second index would silently never be created — a
-        // missing index is invisible until the query plan degrades in production.
-        if (merged.indexes) {
-            const dot = merged.name.indexOf('.');
-            const schemaNamespace = dot > 0 ? merged.name.slice(0, dot) : 'main';
-            for (const index of merged.indexes) {
-                const key = `${schemaNamespace}.${index.name}`;
-                const owner = this.#indexOwners.get(key);
-                if (owner !== undefined && owner !== merged.name) {
-                    throw new Error(`Index name "${index.name}" is already used by table "${owner}" in schema ` +
-                        `"${schemaNamespace}". SQLite index names are per-schema — reusing one ` +
-                        'would silently skip creating the second index.');
-                }
-                this.#indexOwners.set(key, merged.name);
-            }
-        }
+        registerIndexes(merged, this.#indexOwners);
         const model = new Model(this, merged);
         this.#models.push(model);
         this.#log('schema', `define model for "${merged.name}"`, {
@@ -3741,28 +3762,15 @@ const __dirname$1 = dirname(__filename$1);
 class AsyncSqlo {
     #worker;
     #pending = new Map();
-    /** Every model defined on this connection (see the sync `Sqlo`). */
+    /** Index declarations must be checked before any DDL reaches the worker. */
+    #indexOwners = new Map();
     #models = [];
     #nextId = 1;
-    /**
-     * Active transaction nesting depth on this connection. While > 0, ordinary
-     * db-level operations join the open transaction (connection semantics —
-     * the same mental model as the sync `Sqlo`), instead of being queued behind
-     * it on the FIFO lane, where an awaited call would deadlock the transaction.
-     */
+    /** Used for migration diagnostics; scope identity is independent of the worker's stack depth. */
     #txDepth = 0;
-    /**
-     * Async context of the currently running transaction callback. The stored
-     * value is the transaction's unique id (not a boolean): a continuation
-     * leaked past the callback must never be mistaken for the *next*
-     * transaction on the same connection.
-     */
     #txContext = new AsyncLocalStorage();
-    /** Id of the transaction that currently owns the connection, if any. */
-    #activeTxId = null;
-    #txSeq = 0;
-    /** True once close() has been requested (or the worker died). */
-    #closed = false;
+    /** Every close caller must wait for the same queued shutdown, including failures. */
+    #closePromise;
     /**
      * Worker liveness. Once the worker has errored or exited, every future
      * `#send` fails fast instead of posting a message that would never be
@@ -3795,6 +3803,7 @@ class AsyncSqlo {
      *   `define()` schema — they are never sent to the worker.
      */
     constructor(path, options) {
+        assertSqliteRuntime();
         // Align the foreign-key default with the sync Sqlo (#60): enforcement is
         // ON by default. Pass the resolved flag to the worker's DatabaseSync and
         // remember it here for the define() warning.
@@ -3876,12 +3885,11 @@ class AsyncSqlo {
             this.#markDead(code !== 0
                 ? new Error(`AsyncSqlo worker exited unexpectedly (code ${code}). Create a new AsyncSqlo instance.`)
                 : new Error('AsyncSqlo worker has exited. Create a new AsyncSqlo instance to continue.'));
-            if (code !== 0) {
-                for (const [, p] of this.#pending) {
-                    p.reject(this.#deadError);
-                }
-                this.#pending.clear();
+            // Even a clean exit cannot answer messages still pending at this point.
+            for (const [, p] of this.#pending) {
+                p.reject(this.#deadError);
             }
+            this.#pending.clear();
         });
     }
     #markDead(err) {
@@ -3919,6 +3927,8 @@ class AsyncSqlo {
     }
     // ---- Dispatch lane ----
     #enqueue(task) {
+        if (this.#closePromise)
+            return Promise.reject(new Error('AsyncSqlo connection is closing or closed.'));
         const run = this.#tail.then(task);
         // Keep the chain alive even when a task rejects.
         this.#tail = run.then(() => undefined, () => undefined);
@@ -3941,15 +3951,32 @@ class AsyncSqlo {
         // async context join the open transaction. Anything else — e.g. another
         // concurrent request sharing this connection — is queued on the FIFO
         // lane, so it can never be silently rolled back or committed with
-        // someone else's work. See #transactionOnce for where the id is stored.
-        if (this.#inTransactionContext()) {
-            return this.#send(op, sql, params);
-        }
+        // someone else's work. Retained async continuations keep their expired scope.
+        const scope = this.#txContext.getStore();
+        if (scope)
+            return this.#dispatchInScope(scope, op, sql, params);
         return this.#enqueue(() => this.#send(op, sql, params));
     }
-    /** Is the caller running inside the transaction that owns the connection? */
-    #inTransactionContext() {
-        return this.#activeTxId !== null && this.#txContext.getStore() === this.#activeTxId;
+    #assertScope(scope) {
+        if (!scope.active) {
+            throw new Error('AsyncSqlo transaction scope has ended. Use a new transaction or a database-bound model.');
+        }
+        if (scope.child) {
+            throw new Error('AsyncSqlo nested scope is active. Use its handle inside the callback and await it before continuing in the outer scope.');
+        }
+    }
+    async #dispatchInScope(scope, op, sql, params = []) {
+        this.#assertScope(scope);
+        return this.#send(op, sql, params);
+    }
+    /** SQLite has one LIFO savepoint stack, so sibling scopes cannot overlap. */
+    async #withChild(scope, run) {
+        this.#assertScope(scope);
+        const result = run().finally(() => { delete scope.child; });
+        // The outer scope must not commit or roll back until this child unwinds.
+        // Keep a non-rejecting lifetime promise separate from the child's result.
+        scope.child = result.then(() => undefined, () => undefined);
+        return result;
     }
     #send(op, sql, params = []) {
         if (this.#dead) {
@@ -4032,6 +4059,7 @@ class AsyncSqlo {
                 'foreign key enforcement disabled (enableForeignKeyConstraints: false). ' +
                 'ON DELETE / ON UPDATE actions will NOT fire. Enable the option to enforce them.', { code: 'SQLO_FOREIGN_KEYS_DISABLED' });
         }
+        registerIndexes(merged, this.#indexOwners);
         const model = new AsyncModel(this, merged);
         this.#models.push(model);
         this.#logLocal('schema', `define model for "${merged.name}"`, {
@@ -4074,7 +4102,9 @@ class AsyncSqlo {
      * Nested transactions are available on the handle:
      * `tx.transaction(async (inner) => { ... })` — and a nested
      * `db.transaction(...)` call works as well — they use SAVEPOINT / RELEASE
-     * in the worker and share the outer transaction's fate.
+     * in the worker and share the outer transaction's fate. Await each nested
+     * callback before using the enclosing scope again; concurrent siblings and
+     * expired transaction handles are rejected.
      *
      * Production concurrency: SQLite is single-writer, so concurrent writers can
      * hit `SQLITE_BUSY`. Pass `{ retry: n }` to automatically re-run the whole
@@ -4089,9 +4119,9 @@ class AsyncSqlo {
         // nested transaction: run it directly (the worker turns it into a
         // SAVEPOINT). Enqueueing would deadlock — the lane is held by the outer
         // transaction, which is awaiting this very call.
-        if (this.#inTransactionContext()) {
-            return this.#transactionOnce(fn);
-        }
+        const scope = this.#txContext.getStore();
+        if (scope)
+            return this.#withChild(scope, () => this.#transactionOnce(fn));
         // Any other flow — including a concurrent request that happens to share
         // this connection while a transaction is open — must wait for the lane.
         // Previously it joined the open transaction as a savepoint, so its writes
@@ -4114,25 +4144,25 @@ class AsyncSqlo {
         }
     }
     async #transactionOnce(fn, immediate = false) {
-        const isTop = this.#txDepth === 0;
         await this.#send(immediate ? 'txBeginImmediate' : 'txBegin', '');
-        if (isTop) {
-            this.#activeTxId = ++this.#txSeq;
-        }
         this.#txDepth++;
-        const tx = this.#makeTransaction();
+        const scope = { active: true };
+        const tx = this.#makeTransaction(scope);
         let commitStarted = false;
-        const txId = this.#activeTxId;
         try {
-            // `AsyncLocalStorage` scopes every awaited continuation of the callback
-            // to this transaction *id*, so db-bound operations issued here join it
-            // while unrelated concurrent flows are queued (see #dispatch).
-            const result = await this.#txContext.run(txId, () => fn(tx));
+            const result = await this.#txContext.run(scope, () => fn(tx));
+            scope.active = false;
+            if (scope.child) {
+                throw new Error('AsyncSqlo transaction callback ended before its nested scope. Await nested transactions and migrations.');
+            }
             commitStarted = true;
             await this.#send('txCommit', '');
             return result;
         }
         catch (err) {
+            scope.active = false;
+            if (scope.child)
+                await scope.child;
             // If txCommit itself failed, the worker already unwound the transaction;
             // sending a rollback would only desync its depth.
             if (!commitStarted) {
@@ -4147,9 +4177,6 @@ class AsyncSqlo {
         }
         finally {
             this.#txDepth--;
-            if (isTop) {
-                this.#activeTxId = null;
-            }
         }
     }
     /**
@@ -4159,15 +4186,18 @@ class AsyncSqlo {
      * and inside the open transaction. Nested `tx.transaction(...)` recurse
      * into `#transactionOnce`, which the worker turns into a SAVEPOINT.
      */
-    #makeTransaction() {
+    #makeTransaction(scope) {
         const owner = this;
         const tx = {
-            exec: (sql) => owner.#send('exec', sql),
-            all: (sql, ...params) => owner.#send('all', sql, params),
-            get: (sql, ...params) => owner.#send('get', sql, params),
-            run: (sql, ...params) => owner.#send('run', sql, params),
-            transaction: (fn) => owner.#transactionOnce(fn),
-            model: (m) => m.withExecutor(tx),
+            exec: (sql) => owner.#dispatchInScope(scope, 'exec', sql),
+            all: (sql, ...params) => owner.#dispatchInScope(scope, 'all', sql, params),
+            get: (sql, ...params) => owner.#dispatchInScope(scope, 'get', sql, params),
+            run: (sql, ...params) => owner.#dispatchInScope(scope, 'run', sql, params),
+            transaction: (fn) => owner.#withChild(scope, () => owner.#transactionOnce(fn)),
+            model: (m) => {
+                owner.#assertScope(scope);
+                return m.withExecutor(tx);
+            },
         };
         return tx;
     }
@@ -4202,7 +4232,8 @@ class AsyncSqlo {
         // would send txBegin into whatever transaction another flow currently
         // holds, turning the migration into a savepoint of somebody else's work.
         const run = () => this.#migrate(migrations, schema);
-        const applied = this.#inTransactionContext() ? await run() : await this.#enqueue(run);
+        const scope = this.#txContext.getStore();
+        const applied = await (scope ? this.#withChild(scope, run) : this.#enqueue(run));
         this.#logLocal('migrate', applied.length > 0 ? `applied ${applied.length} migration(s)` : 'no pending migrations', { detail: `schema "${schema}"` });
         return applied;
     }
@@ -4298,7 +4329,7 @@ class AsyncSqlo {
     // ---- Connection introspection ----
     /** Whether this wrapper can still serve operations. */
     get isOpen() {
-        return !this.#closed && !this.#dead;
+        return !this.#closePromise && !this.#dead;
     }
     /** The SQLite library version running inside the worker. */
     async version() {
@@ -4350,7 +4381,7 @@ class AsyncSqlo {
      * @param target File path of the backup to create.
      */
     backup(target) {
-        if (this.#inTransactionContext()) {
+        if (this.#txContext.getStore()) {
             throw new Error('backup() cannot run inside a transaction callback — SQLite cannot VACUUM inside a transaction.');
         }
         return this.#enqueue(() => this.#send('backup', target));
@@ -4358,16 +4389,14 @@ class AsyncSqlo {
     // ---- Close ----
     /**
      * Close the worker and its database connection. Waits for all queued
-     * operations (including any running transaction) to finish first.
+     * operations (including any running transaction) to finish first. Repeated
+     * calls return the same completion promise; new external work is rejected.
      */
     close() {
-        if (this.#inTransactionContext()) {
+        if (this.#txContext.getStore()) {
             throw new Error('close() cannot run inside a transaction callback — finish the transaction first.');
         }
-        if (this.#closed)
-            return Promise.resolve();
-        this.#closed = true;
-        return this.#enqueue(() => this.#send('close', ''));
+        return this.#closePromise ??= this.#enqueue(() => this.#send('close', ''));
     }
     /**
      * Terminate the worker immediately (without graceful shutdown). All pending

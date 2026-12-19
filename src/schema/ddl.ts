@@ -223,6 +223,10 @@ export function tableDDL(schema: TableDef): string {
 export function indexDDLs(schema: TableDef): string[] {
   if (!schema.indexes || schema.indexes.length === 0) return [];
 
+  // SQLite qualifies the index, not the table, in CREATE INDEX statements.
+  const dot = schema.name.indexOf('.');
+  const prefix = schema.name.slice(0, dot + 1);
+  const table = quoteIdent(schema.name.slice(dot + 1));
   return schema.indexes.map((idx) => {
     const colList = idx.columns.map((c) => {
       if (typeof c === 'string') return quoteIdent(c);
@@ -237,7 +241,7 @@ export function indexDDLs(schema: TableDef): string[] {
       return `${quoteIdent(c.name)}${dir ? ` ${dir}` : ''}`;
     }).join(', ');
     const unique = idx.unique ? 'UNIQUE ' : '';
-    let sql = `CREATE ${unique}INDEX IF NOT EXISTS ${quoteIdent(idx.name)} ON ${quoteIdent(schema.name)} (${colList})`;
+    let sql = `CREATE ${unique}INDEX IF NOT EXISTS ${quoteIdent(prefix + idx.name)} ON ${table} (${colList})`;
     if (idx.where) {
       const predicate = toFragment(idx.where);
       if (predicate.params.length > 0) {

@@ -696,6 +696,22 @@ describe('AsyncSqlo error propagation', () => {
     await assert.rejects(() => db.exec('THIS IS NOT VALID SQL'), /syntax error/i);
   });
 
+  it('rejects duplicate index names before dispatching async DDL', async () => {
+    const columns = { id: { type: 'INTEGER' } } as const;
+    const indexes = [{ name: 'idx_shared', columns: ['id'], unique: true }];
+    db.define({ name: 'first', columns, indexes });
+    assert.throws(
+      () => db.define({ name: 'second', columns, indexes }),
+      /already used by table "first"/,
+    );
+    await db.attach(':memory:', 'aux');
+    db.define({ name: 'aux.second', columns, indexes });
+    await db.syncAll();
+    assert.equal((await db.get<{ tbl_name: string }>(
+      "SELECT tbl_name FROM aux.sqlite_master WHERE name = 'idx_shared'",
+    ))?.tbl_name, 'second');
+  });
+
   it('define() rejects structurally invalid schemas on the main thread', () => {
     assert.throws(
       () =>

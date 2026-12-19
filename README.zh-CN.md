@@ -2,9 +2,35 @@
 
 `@chaeco/sqlo` 是一个构建在 Node.js 内置 `node:sqlite` 之上的同步、仅支持 SQLite 的 ORM：普通对象 schema DSL、类型化 CRUD 模型、流式查询构造器、SQL 迁移与可选的 worker 线程封装，零第三方运行时依赖。
 
+[English](./README.md) · [安装](#安装) · [快速开始](#快速开始) · [API](#api) · [错误](#错误)
+
+<details open>
+<summary><strong>架构图 · SQLite 的同步与异步执行路径</strong></summary>
+
+```mermaid
+flowchart TD
+    App["应用"] --> Sync["Model 与 QueryBuilder"]
+    App --> Async["AsyncModel 与 AsyncQueryBuilder"]
+    Sync --> Core["Sqlo"]
+    Async --> Client["AsyncSqlo"]
+    Client -->|RPC| Worker["工作线程"]
+    Core --> Local["调用线程的 DatabaseSync"]
+    Worker --> Remote["工作线程的 DatabaseSync"]
+    Pool["MultiSqlo"] -->|每个已打开的租户拥有独立实例| Core
+```
+
+两种查询构造器都在调用线程生成 SQL。`Sqlo` 直接在该线程执行，`AsyncSqlo` 则把操作发给持有独立 `node:sqlite` 连接的工作线程。`MultiSqlo` 按租户管理同步连接。
+
+</details>
+
 **[English](./README.md) · [简体中文](./README.zh-CN.md) · [更新日志](./CHANGELOG.md) · [llms.txt](./llms.txt) · [AGENTS.md](./AGENTS.md)**
 
 ## 安装
+
+<details open>
+<summary>安装命令、运行环境与模块要求</summary>
+
+**0.9.0：** Worker 中同一层的嵌套事务请逐个等待；回调返回后，对应句柄和绑定的模型不再可用。详见[更新日志](./CHANGELOG.md)。
 
 ```bash
 npm install @chaeco/sqlo
@@ -12,7 +38,7 @@ npm install @chaeco/sqlo
 
 | 要求 | 取值 | 说明 |
 |---|---|---|
-| Node.js | `>= 22.5.0` | `node:sqlite` 首次发布的版本；由 `package.json` 的 `engines` 声明。Node.js 将该模块标记为实验性，在仍需要开关的版本上，请以 `--experimental-sqlite` 启动 Node。 |
+| Node.js | 22.x 从 22.18.0 起，或 24.4.0 及以上 | 依赖原生连接状态和整数、约束选项；不支持 Node 23 或 24.0–24.3。无需 SQLite 实验标志。 |
 | 模块体系 | 仅 ESM | `"type": "module"`；`main` 与 `types` 指向 `dist/index.js` 与 `dist/index.d.ts`。不提供 CommonJS 构建。 |
 | 运行时依赖 | 无 | 没有 postinstall，没有原生二进制，没有编译步骤。 |
 | 数据库 | SQLite | 通过 `node:sqlite` 的 `DatabaseSync` 访问；不支持其它数据库引擎。 |
@@ -23,7 +49,14 @@ import { Sqlo } from '@chaeco/sqlo';
 const db = new Sqlo({ path: './app.db' }); // 或 new Sqlo('./app.db')，或 { path: ':memory:' }
 ```
 
+</details>
+
 ## 快速开始
+
+<details open>
+<summary>定义、创建并查询内存表</summary>
+
+保存为 `quick-start.mjs`，运行 `node quick-start.mjs`。示例使用内存库，不会创建数据库文件。
 
 ```ts
 import { Sqlo } from '@chaeco/sqlo';
@@ -59,7 +92,12 @@ db.close();
 | 查询 | `model.query()` | 流式 SELECT 构造器；终端方法是 `all`、`first`、`count`、`pluck`。 |
 | 关闭 | `db.close()` | 在事务内调用会抛错。 |
 
+</details>
+
 ## API
+
+<details>
+<summary>连接、模型、查询与表结构工具</summary>
 
 本节代码片段沿用[快速开始](#快速开始)中创建的 `db` 与 `users`。类成员与顶层导出使用同一套契约结构，只是层级更深一层。
 
@@ -82,6 +120,9 @@ db.close();
 | `isBusyError`、`isConstraintError`、`SQLITE` | 函数 / 值 | SQLite 错误分类 |
 
 ### `new Sqlo(options?) => Sqlo`
+
+<details>
+<summary>创建连接并设置 SQLite 参数</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -120,6 +161,9 @@ lazy.close();
 
 #### 连接状态
 
+<details>
+<summary>查看与管理连接状态</summary>
+
 | 成员 | 类型 | 行为 |
 |---|---|---|
 | `db.isOpen` | `boolean`（getter） | 反映 `DatabaseSync.isOpen`。`close()` 之后或构造时 `open: false` 时为 `false`。 |
@@ -137,7 +181,14 @@ db.clearStatementCache();
 console.log(db.isOpen, db.version, db.statementCacheSize);
 ```
 
+</details>
+
+</details>
+
 ### `db.define(schema) => Model`
+
+<details>
+<summary>从表定义得到类型化模型</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -159,6 +210,9 @@ users.sync();
 
 #### Schema DSL：`TableDef`
 
+<details>
+<summary>表属性与约束</summary>
+
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `name` | `string` | 是 | `"table"`，或附加库使用的 `"schema.table"`。必须匹配 `/^[A-Za-z_][A-Za-z0-9_$]*(\.[A-Za-z_][A-Za-z0-9_$]*)?$/`。 |
@@ -171,7 +225,12 @@ users.sync();
 
 表选项按 SQLite 要求的顺序输出：`WITHOUT ROWID, STRICT`（`STRICT WITHOUT ROWID` 是语法错误）。
 
+</details>
+
 #### Schema DSL：`ColumnDef`
+
+<details>
+<summary>字段选项与默认值</summary>
 
 | 字段 | 类型 | 默认值 | 生成的 SQL / 效果 |
 |---|---|---|---|
@@ -191,7 +250,12 @@ users.sync();
 
 `RefAction` 取值：`'CASCADE'`、`'SET NULL'`、`'SET DEFAULT'`、`'RESTRICT'`、`'NO ACTION'`。
 
+</details>
+
 #### Schema DSL：`IndexDef`
+
+<details>
+<summary>索引属性和唯一性</summary>
 
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
@@ -200,7 +264,12 @@ users.sync();
 | `unique` | `boolean` | 否 | 生成 `CREATE UNIQUE INDEX`。 |
 | `where` | `SqlFragment \| string` | 否 | 部分索引谓词，追加为 `WHERE <expr>`；不得带参数。 |
 
+</details>
+
 #### 列类型与 JavaScript 类型
+
+<details>
+<summary>SQLite 与 JS 值的对应关系</summary>
 
 | SQLite 类型 | TypeScript 行类型 | TypeScript 写入类型 | 允许用于 `STRICT` |
 |---|---|---|---|
@@ -220,7 +289,12 @@ users.sync();
 
 非标准名称合法（SQLite 按类型亲和性处理），但会触发 `SQLO_SCHEMA_WARNING`；由于不在映射集合内，TypeScript 侧按 `string` 处理。`ANY` 在 `STRICT` 表中可用；在非 `STRICT` 表中它同样不在映射集合内，因此会告警并按 `string` 处理。
 
+</details>
+
 #### 可空性与插入必填规则
+
+<details>
+<summary>哪些字段允许为空或省略</summary>
 
 | 字段形态 | 行类型 | 插入时是否必填 |
 |---|---|---|
@@ -253,11 +327,21 @@ type NewPost = InsertOf<typeof postsSchema>;  // id 与 createdAt 可选
 type PostPatch = PatchOf<typeof postsSchema>;
 ```
 
+</details>
+
 #### 通过 JSON 定义表结构
+
+<details>
+<summary>从文件加载表定义</summary>
 
 `check`、`checks` 与部分索引的 `where` 也接受普通 SQL 字符串，因此整份表定义可以放在 JSON 文件里，用 `loadTableDefSync` 加载。JSON 无法表达带绑定参数的片段，因此其中的约束必须是字符串表达式。
 
+</details>
+
 #### 共享基础字段
+
+<details>
+<summary>跨表复用字段</summary>
 
 `baseColumns`（用于 `Sqlo`、`AsyncSqlo` 和 `MultiSqlo.options`）在连接级别声明一次字段。它们会在校验与 DDL 生成之前合并进每个 `define()` schema，同名时 schema 自己的字段优先，并且和普通字段一样参与 `RowOf` / `InsertOf` / `PatchOf`。
 
@@ -277,7 +361,12 @@ users.sync(); // 创建 id、created_at、name
 const row = users.insert({ name: 'alice' }); // { id: number; created_at: string; name: string }
 ```
 
+</details>
+
 #### 复合主键与 `WITHOUT ROWID`
+
+<details>
+<summary>声明多列联合主键</summary>
 
 多于一个 `primaryKey` 字段会生成表级 `PRIMARY KEY (a, b)`；若在每个字段上都写 `PRIMARY KEY`，SQLite 会直接拒绝。`WITHOUT ROWID` 表受支持，要求存在主键，且通常是复合主键。
 
@@ -304,18 +393,35 @@ const m = memberships.findOne({ orgId: 1, userId: 2 });
 
 `findById()` 只接受单个值，在复合主键表上会抛错，而不是只匹配第一个键列。`AUTOINCREMENT` 在 `WITHOUT ROWID` 表中于 `define()` 阶段即被拒绝，因为它依赖 rowid。
 
+</details>
+
 #### 注释仅供文档参考
+
+<details>
+<summary>表结构注释的作用范围</summary>
 
 | 位置 | 效果 |
 |---|---|
 | `TableDef.comment` | 保留在 schema 对象中；不出现在 DDL；被 `schemaDiff` 忽略；`reflectTableSchema` 不返回；`loadTableDefSync` 原样保留。 |
 | `ColumnDef.comment` | 规则同上。SQLite 没有列注释语法，因此不存在经过数据库的往返。 |
 
+</details>
+
 #### 外键默认开启
+
+<details>
+<summary>引用约束对关联表的影响</summary>
 
 `enableForeignKeyConstraints` 默认为 `true`，因此声明的 `ON DELETE` / `ON UPDATE` 会生效。在关闭外键约束的连接上声明 `references`，会在 `define()` 时触发一次 `SQLO_FOREIGN_KEYS_DISABLED` 警告，因为这些动作会静默失效。
 
+</details>
+
+</details>
+
 ### `db.syncAll() => void`
+
+<details>
+<summary>为已注册的模型创建缺失对象</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -328,7 +434,12 @@ const m = memberships.findOne({ orgId: 1, userId: 2 });
 db.syncAll();
 ```
 
+</details>
+
 ### `db.exec(sql) => void`
+
+<details>
+<summary>执行不带绑定参数的 SQL</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -341,7 +452,12 @@ db.syncAll();
 db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)');
 ```
 
+</details>
+
 ### `db.all(sql, ...params) => Row[]`
+
+<details>
+<summary>读取全部匹配行</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -355,7 +471,12 @@ db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)');
 const rows = db.all('SELECT * FROM t WHERE id > ?', 10);
 ```
 
+</details>
+
 ### `db.get(sql, ...params) => Row | undefined`
+
+<details>
+<summary>读取单行或返回 undefined</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -369,7 +490,12 @@ const rows = db.all('SELECT * FROM t WHERE id > ?', 10);
 const one = db.get('SELECT * FROM t WHERE id = ?', 1);
 ```
 
+</details>
+
 ### `db.run(sql, ...params) => { changes, lastInsertRowid }`
+
+<details>
+<summary>写入数据并获取影响行数</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -384,7 +510,12 @@ const info = db.run('INSERT INTO t (name) VALUES (?)', 'alice');
 console.log(info.changes, info.lastInsertRowid);
 ```
 
+</details>
+
 ### `db.prepare(sql) => { all, get, run }`
+
+<details>
+<summary>复用参数化语句</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -398,7 +529,12 @@ const stmt = db.prepare('SELECT * FROM t WHERE name = ?');
 const alice = stmt.get('alice');
 ```
 
+</details>
+
 ### `db.transaction(fn, options?) => T`
+
+<details>
+<summary>提交、回滚与重试</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -417,7 +553,12 @@ db.transaction(() => {
 
 重试规则：退避为 `50 * 2 ** (attempt - 1)` 毫秒（`50`、`100`、`200`……），通过 `Atomics.wait` 实现，因此会阻塞线程。只有 SQLITE_BUSY 会被重试，且只对顶层事务生效——嵌套的 SAVEPOINT 事务属于外层事务，永不重试。`retry: n` 表示首次失败后最多再跑 `n` 次。
 
+</details>
+
 ### `db.migrate(migrations, options?) => MigrationDef[]`
+
+<details>
+<summary>显式应用待执行迁移</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -437,6 +578,9 @@ const status = db.migrationStatus(loadMigrationsSync('./migrations'));
 
 #### 迁移规则
 
+<details>
+<summary>执行顺序、校验和与历史记录</summary>
+
 | 规则 | 说明 |
 |---|---|
 | 版本表 | `_sqlo_migrations`，字段为 `name TEXT PRIMARY KEY NOT NULL`、`applied_at TEXT NOT NULL`、`checksum TEXT`，创建在目标 schema 中（附加库为 `"audit"."_sqlo_migrations"`）。缺少 `checksum` 的旧表会通过 `ALTER TABLE ... ADD COLUMN` 补齐；并发产生的 duplicate-column 错误会被忽略。 |
@@ -447,7 +591,12 @@ const status = db.migrationStatus(loadMigrationsSync('./migrations'));
 | JS 文件 | `.js` / `.cjs` 可以默认导出单个 `MigrationDef` 或它的数组（`.mjs` 通过异步加载器）。 |
 | 读取状态 | `migrationStatus()` 是只读的：它不会创建版本表。 |
 
+</details>
+
 #### 附加库的迁移
+
+<details>
+<summary>为指定附加库应用迁移</summary>
 
 ```ts
 db.attach('./data/audit.db', 'audit');
@@ -462,7 +611,14 @@ db.migrationStatus(auditMigrations, { schema: 'audit' });
 
 跨 schema 的 DDL 把 schema 前缀加在索引名上，而不是表名：`CREATE INDEX audit.idx ON events (msg)`（SQLite 不接受 `ON audit.events`）。
 
+</details>
+
+</details>
+
 ### `db.migrationStatus(migrations, options?) => MigrationStatus[]`
+
+<details>
+<summary>查询待执行与已执行记录</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -476,7 +632,12 @@ db.migrationStatus(auditMigrations, { schema: 'audit' });
 const status = db.migrationStatus([{ name: '001_init', up: 'SELECT 1' }]);
 ```
 
+</details>
+
 ### `db.attach(path, name) => void`
+
+<details>
+<summary>在当前连接上附加数据库</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -497,7 +658,12 @@ logs.insert({ msg: 'user created' });
 db.detach('audit'); // 见下一节
 ```
 
+</details>
+
 ### `db.detach(name) => void`
+
+<details>
+<summary>解除数据库关联</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -505,7 +671,12 @@ db.detach('audit'); // 见下一节
 
 **返回** `void`。`detach()` 会清空预编译语句缓存，因为 schema 名可能被复用。
 
+</details>
+
 ### `db.databaseList() => Array<{ name, file }>`
+
+<details>
+<summary>列出库名和文件位置</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -518,7 +689,12 @@ db.detach('audit'); // 见下一节
 db.databaseList(); // [{ name: 'main', file: '' }]
 ```
 
+</details>
+
 ### `db.tableExists(name) => boolean`
+
+<details>
+<summary>判断指定表是否存在</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -532,7 +708,12 @@ db.tableExists('users');      // true
 db.tableExists('audit.logs'); // 未附加该 schema 时为 false
 ```
 
+</details>
+
 ### `db.backup(target) => void`
+
+<details>
+<summary>将数据库快照写入文件</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -545,7 +726,12 @@ db.tableExists('audit.logs'); // 未附加该 schema 时为 false
 db.backup('/backups/app-2026-12-11.db');
 ```
 
+</details>
+
 ### `Model`
+
+<details>
+<summary>单表的类型化读写接口</summary>
 
 由 `db.define()` 返回；同时对外导出，便于配合自定义 `Executor` 直接使用。成员如下：
 
@@ -588,6 +774,9 @@ users.deleteAll();                       // 删除的行数
 
 #### `update()` / `delete()` 的迁移安全
 
+<details>
+<summary>哪些条件会阻止写入</summary>
+
 `update()` 与 `delete()` 在没有可用 `WHERE` 子句时拒绝执行，因此写错的条件既不会覆盖也不会清空整张表。有意为之的批量语句请走 `db.exec()`。无法安全绑定的条件同样会抛错，而不是退化成匹配全部：
 
 | 条件 | 结果 |
@@ -601,7 +790,14 @@ users.deleteAll();                       // 删除的行数
 db.exec("UPDATE users SET age = 0 WHERE email LIKE '%@example.com'"); // 显式批量更新
 ```
 
+</details>
+
+</details>
+
 ### `QueryBuilder`
+
+<details>
+<summary>构造 SELECT 并执行查询</summary>
 
 由 `model.query()` 获得；同时对外导出，便于配合自定义 `Executor` 使用。链式调用是同步的，终端方法才会执行。
 
@@ -648,6 +844,9 @@ const { sql, params } = users.query().where({ age: { gte: 18 } }).toSql();
 ```
 
 #### WHERE 表达式
+
+<details>
+<summary>筛选运算符与逻辑组合</summary>
 
 条件既可以是 `sql` 片段，也可以是「列名 → 值」的对象。列名会作为标识符加引号，所有值都会绑定。同一对象内的多个条目用 AND 连接；`orWhere()` 开启一个新的 OR 条件组。条件组按从左到右的顺序合并，当操作符发生变化时，已累积的复合子句会被加括号，使生成的 SQL 与链式调用顺序一致。
 
@@ -698,7 +897,12 @@ users.query().where(sql`age = 1 OR age = 2`).where({ name: 'x' });
 // SELECT * FROM "users" WHERE (age = 1 OR age = 2) AND "name" = ?
 ```
 
+</details>
+
 #### 联表查询
+
+<details>
+<summary>合并多张表的记录</summary>
 
 ```ts
 import { sql } from '@chaeco/sqlo';
@@ -714,7 +918,12 @@ const rows = posts
 
 `ON` 子句始终是片段：标识符保持原样，插值出的值变成绑定参数。`rightJoin` 与 `fullJoin` 需要支持 `RIGHT` / `FULL OUTER JOIN` 的 SQLite 构建（3.39 及以上）。
 
+</details>
+
 #### 聚合、分页与投影
+
+<details>
+<summary>分组、选列与限制结果行数</summary>
 
 ```ts
 users.query().count();                                    // number
@@ -735,7 +944,14 @@ users.query().select(sql`COUNT(*) AS "n"`, sql`status`).groupBy(sql`status`).all
 
 因此 `count()` 统计的是同一个构造器实际会返回的行数，包含 `limit()` / `offset()`。`pluck()` 与 `first()` 在构造器的副本上执行，原构造器可以继续复用。
 
+</details>
+
+</details>
+
 ### `MultiSqlo`
+
+<details>
+<summary>按租户管理独立连接</summary>
 
 每个租户一个 SQLite 文件和一个 `Sqlo` 连接。
 
@@ -788,7 +1004,12 @@ pool.closeAll();
 
 达到 `maxOpen` 时，最久未使用的连接会在新连接打开前被关闭。你仍持有的、已被淘汰的连接在下一次使用时抛错；重新调用 `pool.for(userId)` 即可。
 
+</details>
+
 ### `AsyncSqlo`
+
+<details>
+<summary>将数据库操作交给工作线程</summary>
 
 Worker 线程封装：类型与 SQL 构造留在主线程，执行交给持有 `DatabaseSync` 连接的工作线程。每个终端调用都是一次 RPC。
 
@@ -815,7 +1036,7 @@ Worker 线程封装：类型与 SQL 构造留在主线程，执行交给持有 `
 | `tableExists` | `(name: string) => Promise<boolean>` | — |
 | `version` | `() => Promise<string>` | 是方法，不是 getter。 |
 | `backup` | `(target: string) => Promise<void>` | 在事务回调内**抛出**。 |
-| `close` | `() => Promise<void>` | 等待排队工作完成后关闭 worker。在事务回调内**抛出**。 |
+| `close` | `() => Promise<void>` | 等待已入队的工作后关闭 Worker。重复调用返回同一个完成 Promise，不再接受新发起的外部工作。**禁止**在事务回调内调用。 |
 | `isOpen` | `boolean`（getter） | `close()`、`terminate()` 之后，或 worker 已死亡时为 `false`。 |
 | `terminate` | `() => void` | 立即终止 worker；进行中与后续操作全部拒绝。 |
 
@@ -835,6 +1056,9 @@ await db.close();
 
 #### 异步事务
 
+<details>
+<summary>用同一个事务句柄执行多项操作</summary>
+
 ```ts
 const users = db.define({
   name: 'users',
@@ -851,14 +1075,21 @@ await db.transaction(async (tx) => {
 
 | 行为 | 说明 |
 |---|---|
-| 事务句柄 | 回调收到 `AsyncTransaction`：`exec`、`all`、`get`、`run`、`transaction`、`model`。通过句柄的操作一定在该事务内执行。 |
-| 连接语义 | 在回调内部 await 的 `db` 级操作会加入已打开的事务，事务身份保存在 `AsyncLocalStorage` 的 id 中。 |
+| 事务句柄 | 回调收到 `AsyncTransaction`：`exec`、`all`、`get`、`run`、`transaction`、`model`。句柄与 `tx.model()` 绑定的模型在所属回调结束后失效。 |
+| 连接语义 | 在回调内 await 的 `db` 级操作使用其所属的事务作用域。回调结束后，从其作用域派生的延迟操作会被拒绝。 |
 | 并发 | 共享该连接的其它流程会排在 FIFO 队列上直到事务结束，因此两个请求不会互相提交或回滚对方的数据。 |
 | 嵌套 | `tx.transaction(async (inner) => …)` 在 worker 中编译为 `SAVEPOINT` / `RELEASE`，与外层事务同命运。 |
 | 重试 | `retry` 会整段重跑事务，使用真正的 `setTimeout` 退避（`50`、`100`、`200`……毫秒），期间派发通道保持空闲。仅重试 SQLITE_BUSY；嵌套事务永不重试。 |
 | 限制 | 在事务回调内调用 `close()` 与 `backup()` 会抛错。没有查询超时或取消：长语句会让它的 Promise 一直挂起。 |
 
+</details>
+
+</details>
+
 ### `AsyncModel`
+
+<details>
+<summary>异步操作类型化模型</summary>
 
 由 `AsyncSqlo#define()` 返回。方法与 `Model` 一一对应，均返回 `Promise`：
 
@@ -890,7 +1121,12 @@ await users.update({ email: 'b@example.com' }, { id: row.id });
 await users.delete({ id: row.id });
 ```
 
+</details>
+
 ### `AsyncQueryBuilder`
+
+<details>
+<summary>在调用线程组装 SQL，由工作线程执行</summary>
 
 由 `AsyncModel#query()` 返回。链式调用同步执行并在主线程编译 SQL；只有终端调用返回 Promise：
 
@@ -908,7 +1144,12 @@ const adults = await users.query().where({ email: { notLike: '%@spam.io' } }).or
 const total = await users.query().where({ email: { notLike: '%@spam.io' } }).count();
 ```
 
+</details>
+
 ### `sql`
+
+<details>
+<summary>使用绑定参数组合语句片段</summary>
 
 标签模板，用于构造 `SqlFragment`：插值成为 `?` 占位符并收集到 `params`。`SqlFragment` 会连同自身文本与参数拼接；`Ident` 会被加引号；其它值被绑定。片段是冻结对象。
 
@@ -931,7 +1172,12 @@ isFragment(frag);                            // true
 
 `Model` 与 `QueryBuilder` 生成的每条语句都经过这套机制：值始终绑定，从不字符串拼接。
 
+</details>
+
 ### `sql.ident(name) => Ident`
+
+<details>
+<summary>将插值内容标记为标识符</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -940,7 +1186,12 @@ isFragment(frag);                            // true
 **返回** `Ident` —— 冻结；插入到 `sql\`...\`` 时会被加引号。
 **抛出** —— `Error('Invalid identifier: "<name>". Must match /…/')`。
 
+</details>
+
 ### `raw(text, params?) => SqlFragment`
+
+<details>
+<summary>提供 SQL 片段和绑定参数</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -949,7 +1200,12 @@ isFragment(frag);                            // true
 
 **返回** `SqlFragment` —— `{ text, params }`，冻结；`isFragment()` 可识别。
 
+</details>
+
 ### `quoteIdent(name) => string`
+
+<details>
+<summary>引用单个标识符</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -958,7 +1214,12 @@ isFragment(frag);                            // true
 **返回** `string` —— 按 `.` 拆分后逐段加双引号（`a.b` → `"a"."b"`）。
 **抛出** —— 出现其它字符时抛 `Error('Invalid SQL identifier: "<name>". …')`。
 
+</details>
+
 ### `quoteTable(ref) => string`
+
+<details>
+<summary>引用可带库名前缀的表名</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -966,7 +1227,12 @@ isFragment(frag);                            // true
 
 **返回** `string` —— `"table"` 或 `"table" AS "alias"`。
 
+</details>
+
 ### `isFragment(v) => boolean`
+
+<details>
+<summary>识别 SQL 片段</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -974,7 +1240,12 @@ isFragment(frag);                            // true
 
 **返回** `boolean` —— 对 `sql\`...\`` 或 `raw()` 生成的值返回 `true`。
 
+</details>
+
 ### `isIdent(v) => boolean`
+
+<details>
+<summary>识别标识符包装对象</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -982,7 +1253,12 @@ isFragment(frag);                            // true
 
 **返回** `boolean` —— 对 `sql.ident()` 生成的值返回 `true`。
 
+</details>
+
 ### `tableDDL(schema) => string`
+
+<details>
+<summary>生成建表语句</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -1007,7 +1283,12 @@ tableDDL({
 // )
 ```
 
+</details>
+
 ### `columnDDL(col, options?) => string`
+
+<details>
+<summary>生成单个字段的定义</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -1024,7 +1305,12 @@ columnDDL({ type: 'TEXT', notNull: true, default: 'draft' });  // TEXT NOT NULL 
 columnDDL({ type: 'INTEGER' }, { omitPrimaryKey: true });      // INTEGER
 ```
 
+</details>
+
 ### `indexDDLs(schema) => string[]`
+
+<details>
+<summary>生成创建索引的语句</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -1044,7 +1330,12 @@ indexDDLs({
 // ['CREATE UNIQUE INDEX IF NOT EXISTS "idx_users_name" ON "users" ("name" DESC)']
 ```
 
+</details>
+
 ### `schemaDiff(from, to) => SchemaDiff`
+
+<details>
+<summary>对比表定义但不执行变更</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -1085,6 +1376,9 @@ const diff = schemaDiff(actual, desired);
 
 #### SQLite 无法就地完成的列与表变更
 
+<details>
+<summary>识别需要重建表的变更</summary>
+
 | 变更 | 输出 |
 |---|---|
 | 新增列：既不是 `PRIMARY KEY` 也不是 `UNIQUE`，不是没有 `default` 的 `NOT NULL`，也没有带非 NULL `default` 的外键 | `ALTER TABLE … ADD COLUMN …;` |
@@ -1101,7 +1395,14 @@ const diff = schemaDiff(actual, desired);
 
 表重建迁移的含义是：用目标定义创建新表，`INSERT INTO new SELECT … FROM old`，`DROP TABLE old`，`ALTER TABLE new RENAME TO old`。
 
+</details>
+
+</details>
+
 ### `generateMigrationSql(from, to, header?) => string`
+
+<details>
+<summary>将表结构差异转换为 SQL 脚本</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -1119,7 +1420,12 @@ const text = generateMigrationSql(actual, desired, '-- 003_add_email.sql');
 // 审查后保存为 migrations/003_add_email.sql，再执行 db.migrate(loadMigrationsSync('./migrations'))
 ```
 
+</details>
+
 ### `reflectTableSchema(exec, table) => TableDef`
+
+<details>
+<summary>读取数据库中的实际表结构</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -1136,7 +1442,12 @@ const actual = reflectTableSchema(db, 'users');
 const auditLogs = reflectTableSchema(db, 'audit.logs');
 ```
 
+</details>
+
 ### `loadTableDefSync(path) => TableDef`
+
+<details>
+<summary>同步读取 JSON 表定义</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -1165,7 +1476,12 @@ users.sync();
 }
 ```
 
+</details>
+
 ### `loadMigrationsSync(dir) => MigrationDef[]`
+
+<details>
+<summary>同步读取迁移文件</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -1180,7 +1496,12 @@ import { loadMigrationsSync } from '@chaeco/sqlo';
 const migrations = loadMigrationsSync('./migrations');
 ```
 
+</details>
+
 ### `loadMigrations(dir) => Promise<MigrationDef[]>`
+
+<details>
+<summary>异步读取迁移文件</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -1197,7 +1518,12 @@ await db.migrate(await loadMigrations('./migrations'));
 await db.close();
 ```
 
+</details>
+
 ### `isBusyError(e) => boolean`
+
+<details>
+<summary>识别数据库繁忙错误</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -1218,7 +1544,12 @@ try {
 }
 ```
 
+</details>
+
 ### `isConstraintError(e) => boolean`
+
+<details>
+<summary>识别违反约束的错误</summary>
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -1239,7 +1570,12 @@ try {
 }
 ```
 
+</details>
+
 ### `SQLITE`
+
+<details>
+<summary>用于错误分类的 SQLite 结果码</summary>
 
 | 常量 | 值 | 含义 |
 |---|---|---|
@@ -1259,7 +1595,12 @@ SQLITE.BUSY;       // 5
 SQLITE.CONSTRAINT; // 19
 ```
 
+</details>
+
 ### 类型
+
+<details>
+<summary>导出接口与类型推导</summary>
 
 全部导出类型。均为类型导出（`import type { … } from '@chaeco/sqlo'`）。
 
@@ -1301,90 +1642,150 @@ SQLITE.CONSTRAINT; // 19
 
 `journalMode` 选项接受 `'DELETE'`、`'TRUNCATE'`、`'PERSIST'`、`'MEMORY'`、`'WAL'`、`'OFF'` 六个字面量；`dist/index.d.ts` 中声明的 `SqliteJournalMode` 别名不在包的导出列表内，请直接写联合类型或字符串字面量。
 
+</details>
+
+</details>
+
 ## 行为
+
+<details>
+<summary>运行时行为与并发语义</summary>
 
 这里记录无法从签名直接看出的语义，按主题分组，每条都指向实现位置。
 
 ### 外键与约束
 
+<details>
+<summary>约束生效条件与警告</summary>
+
 | 行为 | 实际语义 | 源码 |
 |---|---|---|
 | 外键默认开启 | `enableForeignKeyConstraints` 默认 `true` 并传给 `DatabaseSync` 构造函数，因此 `ON DELETE` / `ON UPDATE` 会生效。在关闭外键的连接上声明 `references` 时，`define()` 会发出一次 `SQLO_FOREIGN_KEYS_DISABLED` 警告，除此之外不做改动。 | `src/core/sqlo.ts:709`、`src/core/sqlo.ts:717` |
 
+</details>
+
 ### `WITHOUT ROWID` 与复合主键
+
+<details>
+<summary>插入后如何定位记录</summary>
 
 | 行为 | 实际语义 | 源码 |
 |---|---|---|
 | `WITHOUT ROWID` 约束 | 要求至少一个主键列（`Error('Table "<t>": WITHOUT ROWID requires a PRIMARY KEY.')`），在校验阶段与 `columnDDL`/`tableDDL` 阶段都禁止 `AUTOINCREMENT`，并以 `WITHOUT ROWID[, STRICT]` 的形式输出在右括号之后。 | `src/schema/validate.ts:174`、`src/schema/ddl.ts:158`、`src/schema/ddl.ts:202` |
 | 复合主键 | 多于一个 `primaryKey` 字段时省略列级子句，改为一条表级 `PRIMARY KEY ("a", "b")`。`findById()` 拒绝猜测。 | `src/schema/ddl.ts:156`、`src/model/model.ts:243` |
 
+</details>
+
 ### 显式 DDL 与 schema 状态
+
+<details>
+<summary>定义模型与同步表结构的区别</summary>
 
 | 行为 | 实际语义 | 源码 |
 |---|---|---|
-| 仅显式 DDL | `define()` 从不接触数据库。`sync()` / `syncAll()` 生成 `CREATE TABLE IF NOT EXISTS` + `CREATE INDEX IF NOT EXISTS`；`migrate()` 执行给定的 SQL。任何 diff 都不会被自动应用。 | `src/model/model.ts:149`、`src/core/sqlo.ts:768`、`src/schema/diff.ts:4` |
-| 索引名按 schema 唯一 | `define()` 按 schema 记录索引名，两个表声明同一名称时抛错，因为 `CREATE INDEX IF NOT EXISTS` 会静默跳过第二个索引。 | `src/core/sqlo.ts:730` |
+| 仅显式 DDL | `define()` 从不接触数据库。`sync()` / `syncAll()` 生成 `CREATE TABLE IF NOT EXISTS` + `CREATE INDEX IF NOT EXISTS`；`migrate()` 执行给定的 SQL。任何 diff 都不会被自动应用。 | `src/model/model.ts:149`、`src/core/sqlo.ts:749`、`src/schema/diff.ts:4` |
+| 索引名按 schema 唯一 | `Sqlo.define()` 和 `AsyncSqlo.define()` 都拒绝同一连接、同一 schema 内跨表重名的索引，名称不区分大小写。失败的定义不占用名称，不同附加库可重用同名索引。 | `src/schema/validate.ts` |
 | `column.comment` 无效力 | 仅供文档：不进 DDL、不进 `schemaDiff` 的比较键、无法从数据库读取。 | `src/schema/types.ts:61`、`src/schema/diff.ts:96` |
 
+</details>
+
 ### 查询构造
+
+<details>
+<summary>SQL 的生成和执行时机</summary>
 
 | 行为 | 实际语义 | 源码 |
 |---|---|---|
 | WHERE 安全网 | 没有任何有效操作符的对象、未知操作符、元素个数不对的 `between`、或非普通对象值都会抛错。空的 `in` / 数组条件编译为 `0`（不匹配行），空的 `notIn` 编译为 `1`（匹配所有行），而不是生成非法 SQL。 | `src/query/query-builder.ts:571`、`src/query/query-builder.ts:592` |
 | AND/OR 优先级 | 条件组按从左到右合并；操作符变化时，只有已累积的子句是复合的才加括号。调用方片段在包含顶层 `AND`/`OR` 时加括号，检测是结构化的（跳过引号、方括号与圆括号）。 | `src/query/query-builder.ts:459`、`src/query/query-builder.ts:648` |
 
+</details>
+
 ### 模型写入
+
+<details>
+<summary>写入行为与限制</summary>
 
 | 行为 | 实际语义 | 源码 |
 |---|---|---|
 | `update()` / `delete()` 必须有 WHERE | 先编译条件；空子句会抛错，而不是生成全表语句。`deleteAll()` 是显式的全表逃生舱。 | `src/model/model.ts:303`、`src/model/model.ts:325`、`src/model/model.ts:343` |
 | 插入用第二条语句取回行 | rowid 表使用 `run().lastInsertRowid`，`WITHOUT ROWID` 表使用主键列。刻意不用 `INSERT … RETURNING`，因为它返回 `AFTER` 触发器之前的值。 | `src/model/model.ts:85`、`src/model/model.ts:161` |
 
+</details>
+
 ### 事务与锁竞争
+
+<details>
+<summary>事务等待、回滚和重试的条件</summary>
 
 | 行为 | 实际语义 | 源码 |
 |---|---|---|
 | 事务形态 | 顶层 `BEGIN` / `COMMIT` / `ROLLBACK`；嵌套 `SAVEPOINT "sqlo_sp_<depth>"` / `RELEASE`，嵌套回滚失败时也会释放保存点，长事务不会无限累积。`COMMIT` 失败会触发 `ROLLBACK` 并恢复深度，连接不会停在孤立事务里。 | `src/core/sqlo.ts:543`、`src/core/sqlo.ts:579` |
 | 锁竞争重试 | `transaction(fn, { retry })` 在 SQLITE_BUSY 时从新的 `BEGIN` 重跑，退避为 `50 * 2 ** (n - 1)` 毫秒，通过 `Atomics.wait`（阻塞线程）。其它错误立即传播；嵌套 SAVEPOINT 事务永不重试；最多重跑 `retry` 次。 | `src/core/sqlo.ts:511`、`src/core/sqlo.ts:533` |
-| 异步重试 | 算术相同，但等待是 `setTimeout` 的 Promise，退避期间派发通道保持空闲。 | `src/async/async.ts:591` |
+| 异步重试 | 算术相同，但等待是 `setTimeout` 的 Promise，退避期间派发通道保持空闲。 | `src/async/async.ts:594` |
 | 异步回调被拒绝 | 同步 `transaction()` 的回调返回 thenable 时抛 `TypeError`，因为回调会在事务提交之后才继续。 | `src/core/sqlo.ts:563` |
-| 事务内 `close()` | 抛错，避免外层 `transaction()` 误以为还能在重新打开的连接上提交。仅取值的 getter 与语句辅助函数同样会先检查连接状态。 | `src/core/sqlo.ts:899`、`src/core/sqlo.ts:960` |
+| 事务内 `close()` | 抛错，避免外层 `transaction()` 误以为还能在重新打开的连接上提交。仅取值的 getter 与语句辅助函数同样会先检查连接状态。 | `src/core/sqlo.ts:880`、`src/core/sqlo.ts:941` |
+
+</details>
 
 ### 单连接语义
+
+<details>
+<summary>调用线程上的执行方式</summary>
 
 | 行为 | 实际语义 | 源码 |
 |---|---|---|
 | 每进程一个同步连接 | 每条语句、`busy_timeout` 等待与重试退避都跑在调用线程上。同一进程内两个连接争抢写锁时，持锁方无法在另一方等待期间提交，等待只能到期。跨进程竞争不受影响。 | `src/core/sqlo.ts:191`、`src/core/sqlo.ts:538` |
-| 行规范化 | `node:sqlite` 返回无原型对象；`all` / `get` / `prepare().all()` 会复制为普通对象，因此展开、`JSON.stringify` 与深比较行为正常。`db.raw()` 返回原始对象。 | `src/core/sqlo.ts:1090` |
+| 行规范化 | `node:sqlite` 返回无原型对象；`all` / `get` / `prepare().all()` 会复制为普通对象，因此展开、`JSON.stringify` 与深比较行为正常。`db.raw()` 返回原始对象。 | `src/core/sqlo.ts:1071` |
 | boolean 绑定 | 同步层与 worker 层都把 `true`/`false` 转成 `1`/`0`；`node:sqlite` 不接受 boolean。读回时为 `number`。 | `src/core/bind.ts:11`、`src/async/async-worker.ts:122` |
 | `journalMode` 仅在设置时应用 | 只有显式传入选项才执行 PRAGMA，因为日志模式持久化在文件中：已是 WAL 的数据库只有显式传 `'DELETE'` 才会切回。 | `src/core/sqlo.ts:203`、`src/core/sqlo.ts:239` |
 
+</details>
+
 ### 预编译语句缓存
+
+<details>
+<summary>缓存复用、淘汰和失效</summary>
 
 | 行为 | 实际语义 | 源码 |
 |---|---|---|
-| 预编译语句缓存 | 每连接一份，键为精确的 SQL 文本，删除+重插维护 LRU 顺序，上限由 `statementCache` 决定（默认 128；`0` 关闭缓存但仍会预编译）。当 `exec()` / `run()` 看到表、索引、视图、触发器或虚拟表的 `CREATE`/`ALTER`/`DROP`，或 `VACUUM`/`ATTACH`/`DETACH` 时清空；`attach()`、`detach()`、每次迁移、`open()`/`close()` 之后也会清空。 | `src/core/sqlo.ts:979`、`src/core/sqlo.ts:1087` |
-| 通过 `raw()` 执行 DDL 与缓存 | `db.raw()` 返回驱动对象，其 DDL 不会被上述检测发现；请自行调用 `clearStatementCache()`。 | `src/core/sqlo.ts:254`、`src/core/sqlo.ts:920` |
+| 预编译语句缓存 | 每连接一份，键为精确的 SQL 文本，删除+重插维护 LRU 顺序，上限由 `statementCache` 决定（默认 128；`0` 关闭缓存但仍会预编译）。当 `exec()` / `run()` 看到表、索引、视图、触发器或虚拟表的 `CREATE`/`ALTER`/`DROP`，或 `VACUUM`/`ATTACH`/`DETACH` 时清空；`attach()`、`detach()`、每次迁移、`open()`/`close()` 之后也会清空。 | `src/core/sqlo.ts:960`、`src/core/sqlo.ts:1068` |
+| 通过 `raw()` 执行 DDL 与缓存 | `db.raw()` 返回驱动对象，其 DDL 不会被上述检测发现；请自行调用 `clearStatementCache()`。 | `src/core/sqlo.ts:254`、`src/core/sqlo.ts:901` |
+
+</details>
 
 ### 迁移
 
+<details>
+<summary>记录已执行的变更</summary>
+
 | 行为 | 实际语义 | 源码 |
 |---|---|---|
-| 迁移记账 | 每个 schema 一张 `_sqlo_migrations(name, applied_at, checksum)`；每个迁移一个 `BEGIN IMMEDIATE`；已应用集合在事务内重新读取；校验和为 `sha256(name \0 up \0 down)`；只有 up。 | `src/migration/migration.ts:43`、`src/core/sqlo.ts:838`、`src/migration/migration.ts:97` |
-| 迁移失败报告 | 任何失败都包装成 `Error('Migration "<name>" failed (<scope>).', { cause })`；原始错误（包括异步 `up()` 的 `TypeError`）在 `cause` 中。 | `src/core/sqlo.ts:848`、`src/core/sqlo.ts:1061` |
-| `migrationStatus()` 只读 | 版本表只会由 `migrate()` 创建；表不存在时状态返回 `appliedAt: null`。 | `src/core/sqlo.ts:883` |
+| 迁移记账 | 每个 schema 一张 `_sqlo_migrations(name, applied_at, checksum)`；每个迁移一个 `BEGIN IMMEDIATE`；已应用集合在事务内重新读取；校验和为 `sha256(name \0 up \0 down)`；只有 up。 | `src/migration/migration.ts:43`、`src/core/sqlo.ts:819`、`src/migration/migration.ts:97` |
+| 迁移失败报告 | 任何失败都包装成 `Error('Migration "<name>" failed (<scope>).', { cause })`；原始错误（包括异步 `up()` 的 `TypeError`）在 `cause` 中。 | `src/core/sqlo.ts:829`、`src/core/sqlo.ts:1042` |
+| `migrationStatus()` 只读 | 版本表只会由 `migrate()` 创建；表不存在时状态返回 `appliedAt: null`。 | `src/core/sqlo.ts:864` |
+
+</details>
 
 ### 异步与多租户隔离
 
+<details>
+<summary>工作线程与租户连接的边界</summary>
+
 | 行为 | 实际语义 | 源码 |
 |---|---|---|
-| 异步 worker 归属 | 每个 `AsyncSqlo` 一个 worker，各自持有 `DatabaseSync`、语句缓存与事务深度。普通操作在 FIFO 通道上串行；事务打开期间，只有来自该事务 `AsyncLocalStorage` 上下文的调用才会绕过通道。worker 死亡后每次调用都拒绝，不会挂起。 | `src/async/async.ts:389`、`src/async/async.ts:406` |
-| 异步事务隔离 | 共享连接的并发流程绝不会加入已打开的事务，而是排队等待。事务身份是数字 id，泄漏到回调之后的续体也无法加入下一个事务。 | `src/async/async.ts:583`、`src/async/async.ts:607` |
+| 异步 worker 归属 | 每个 `AsyncSqlo` 一个 worker，各自持有 `DatabaseSync`、语句缓存与事务深度。普通操作在 FIFO 通道上串行；事务打开期间，只有来自该事务 `AsyncLocalStorage` 上下文的调用才会绕过通道。worker 死亡后每次调用都拒绝，不会挂起。 | `src/async/async.ts:390`、`src/async/async.ts:407` |
+| 异步事务隔离 | 共享连接的并发流程绝不会加入已打开的事务，而是排队等待。每项嵌套事务或迁移必须等待完成后再使用外层作用域。子作用域运行期间，外层操作及并行的同级操作会被拒绝。如果回调返回时子作用域仍在运行，Sqlo 会先等其结束，再回滚外层作用域。 | `src/async/async.ts` |
 | 租户隔离 | `MultiSqlo` 校验 `userId`，拒绝包含分隔符或 `..` 的文件名，拒绝两个用户映射到同一文件，并覆盖调用方传入的 `path`。基础迁移在首次访问时执行且幂等。 | `src/core/multi-sqlo.ts:104`、`src/core/multi-sqlo.ts:169` |
 | 租户淘汰 | 达到 `maxOpen`（默认 100）时，最久未使用的连接会在新连接打开前被关闭并移除；`closeAll()` 会保留关闭失败的连接，便于调用方重试。 | `src/core/multi-sqlo.ts:151`、`src/core/multi-sqlo.ts:219` |
 | 附加库的硬限制 | 附加属于 SQLite 自身机制：默认构建最多 10 个附加库（`SQLITE_MAX_ATTACHED`），`REFERENCES` 不能指向另一个库（解析期报错），原子性按文件而非跨文件保证。 | `src/core/sqlo.ts:644`、`src/core/sqlo.ts:668` |
 
+</details>
+
 ### 日志
+
+<details>
+<summary>配置和读取运行事件</summary>
 
 | 行为 | 实际语义 | 源码 |
 |---|---|---|
@@ -1405,18 +1806,25 @@ db.all('SELECT * FROM users WHERE email = ?', 'a@b.c');
 // onLog 收到 { event: 'query', sql: 'SELECT ...', params: ['a@b.c'], durationMs: 0.3, ... }
 ```
 
+</details>
+
+</details>
+
 ## 错误
+
+<details>
+<summary>错误消息、原因与处理方式</summary>
 
 `Sqlo` 不新增自己的错误码：消息就是契约，`node:sqlite` 的错误保留其 `errcode` / `errstr`，可用 `isBusyError` / `isConstraintError` 分类。
 
 | 报错 / 消息 | 触发条件 | 处理方式 |
 |---|---|---|
 | `ERR_SQLITE_ERROR`（附带 `errcode`、`errstr`） | `node:sqlite` 抛出的任何 SQLite 失败：语法错误、约束、锁、I/O。 | 用 `isConstraintError` / `isBusyError` 分支，或对照 `SQLITE` 读 `errcode`。依据：`src/core/error.ts:13`。 |
-| `Invalid journalMode: "<value>". Expected one of: DELETE, TRUNCATE, PERSIST, MEMORY, WAL, OFF.` | `journalMode` 不在六个模式内。 | 传入列出的模式，或省略该选项。依据：`src/core/sqlo.ts:184`、`src/async/async.ts:230`。 |
+| `Invalid journalMode: "<value>". Expected one of: DELETE, TRUNCATE, PERSIST, MEMORY, WAL, OFF.` | `journalMode` 不在六个模式内。 | 传入列出的模式，或省略该选项。依据：`src/core/sqlo.ts:184`、`src/async/async.ts:231`。 |
 | `Invalid busyTimeout: <value>. Expected an integer >= 0.` | `busyTimeout` 不是非负整数。 | 传 `0` 表示快速失败，或传正整数。依据：`src/core/sqlo.ts:192`。 |
 | `Invalid statementCache: <value>. Expected an integer >= 0.` | `statementCache` 不是非负整数。 | 传 `0` 关闭缓存。依据：`src/core/sqlo.ts:197`。 |
 | `Invalid schema for table "<name>":` + 缩进列表 | `validateSchema` 报错：缺少 `type`、类型名不安全、`autoIncrement` 用法错误、`WITHOUT ROWID` 没有主键、`STRICT` 使用了不允许的类型、`references` 标识符或动作非法、`DEFAULT`/`CHECK`/索引 `WHERE` 携带绑定参数、索引重复或为空声明。 | 修正 schema；列表会指出出问题的列或索引。依据：`src/schema/validate.ts:66`、`src/core/sqlo.ts:705`。 |
-| `Index name "<name>" is already used by table "<owner>" in schema "<schema>". …` | 同一连接上的两个表在同一 schema 声明了同名索引。 | 改名；SQLite 的索引名按 schema 唯一。依据：`src/core/sqlo.ts:737`。 |
+| `Index name "<name>" is already used by table "<owner>" in schema "<schema>". …` | 同一连接上的两个表在同一 schema 声明了同名索引。 | 改名；SQLite 的索引名按 schema 唯一。依据：`src/schema/validate.ts`。 |
 | `Invalid/unsafe column type: "<type>". …` | 类型包含字母/数字/空格/可选数字长度之外的字符，或包含约束关键字。 | 使用普通类型名。依据：`src/schema/validate.ts:54`、`src/schema/ddl.ts:78`。 |
 | `AUTOINCREMENT requires a single-column INTEGER PRIMARY KEY.` | `columnDDL` 收到 `autoIncrement` 但没有 `INTEGER` 主键。 | 使用 `{ type: 'INTEGER', primaryKey: true, autoIncrement: true }`。依据：`src/schema/ddl.ts:91`。 |
 | `Column "<col>": AUTOINCREMENT is not allowed in a WITHOUT ROWID table.` | `WITHOUT ROWID` 与 `autoIncrement` 同时使用。 | 去掉其中一个。依据：`src/schema/ddl.ts:161`、`src/schema/validate.ts:111`。 |
@@ -1436,31 +1844,36 @@ db.all('SELECT * FROM users WHERE email = ?', 'a@b.c');
 | `Cannot resolve row after insert on WITHOUT ROWID table "<table>": primary key column "<pk>" was not provided in insert data.` | 向 `WITHOUT ROWID` 表插入时缺少主键列。 | 提供全部主键列。依据：`src/model/model.ts:97`。 |
 | `Table "<table>" has no primary key column defined. Use findOne() instead.` / `Table "<table>" has a composite primary key (<cols>). Use findOne({ ... }) with all key columns instead.` | 对无法用单个值定位的表调用 `findById()`。 | 使用 `findOne({ … })`。依据：`src/model/model.ts:239`、`src/model/model.ts:246`。 |
 | `insertMany: chunkSize must be a positive integer, got <value>.` | `chunkSize` 不是 `>= 1` 的整数。 | 省略它（单事务），或传正整数。依据：`src/model/model.ts:200`。 |
-| `Database is closed.` / `Database connection is not open.` | 在 `close()` 之后发语句，或连接被 `raw()` 关闭。 | 调用 `db.open()` 或新建 `Sqlo`。依据：`src/core/sqlo.ts:961`。 |
-| `Cannot close the database inside a transaction — commit or roll back first.` | 事务打开时调用 `close()`。 | 先结束事务。依据：`src/core/sqlo.ts:903`。 |
+| `Database is closed.` / `Database connection is not open.` | 在 `close()` 之后发语句，或连接被 `raw()` 关闭。 | 调用 `db.open()` 或新建 `Sqlo`。依据：`src/core/sqlo.ts:942`。 |
+| `Cannot close the database inside a transaction — commit or roll back first.` | 事务打开时调用 `close()`。 | 先结束事务。依据：`src/core/sqlo.ts:884`。 |
 | `backup() cannot run inside a transaction — SQLite cannot VACUUM inside a transaction.` | 事务内调用 `backup()`。 | 移到事务之外。依据：`src/core/sqlo.ts:343`。 |
 | `Sqlo.transaction() received an async callback (returned a Promise). …` | 同步 `transaction()` 的回调返回 thenable。 | 使用 `AsyncSqlo.transaction()`，或改用同步回调。依据：`src/core/sqlo.ts:567`。 |
 | `Invalid table name "<name>": expected "table" or "schema.table".` | `tableExists()` 收到两个以上点号的名称。 | 传 `"table"` 或 `"schema.table"`。依据：`src/core/sqlo.ts:318`。 |
 | `Invalid database name: "<name>". ATTACH requires a plain name without dots.` | `attach()` 的 schema 名含点号。 | 使用 `'audit'` 这类普通名称。依据：`src/core/sqlo.ts:650`。 |
-| `Every migration must have a non-empty name.` / `Duplicate migration name: "<name>".` | 数组中存在空名迁移，或两个迁移同名。 | 为每个迁移取唯一且非空的名称。依据：`src/core/sqlo.ts:799`、`src/core/sqlo.ts:802`。 |
-| `Migration "<name>" changed after it was applied (checksum mismatch). Applied migrations must stay immutable.` | 已应用迁移的 `name`/`up`/`down` 文本被修改。 | 撤销修改，改为新增一个迁移。依据：`src/core/sqlo.ts:820`、`src/core/sqlo.ts:754`。 |
-| `Migration "<name>" failed (transaction rolled back).` / `… (rolled back to savepoint).` / `Migration "<name>" failed. DB has been rolled back.` | 迁移 SQL 或 `up()` 抛错。原始错误在 `cause` 中。 | 修正迁移；之前的迁移保持已应用。依据：`src/core/sqlo.ts:848`、`src/async/async.ts:779`。 |
-| `Migration "<name>" returned a Promise from an async up(). …` | 同步 `migrate()` 收到异步 `up()`。通过 `cause` 访问。 | 使用同步 `up()`，或 `AsyncSqlo.migrate()`。依据：`src/core/sqlo.ts:1061`。 |
+| `Every migration must have a non-empty name.` / `Duplicate migration name: "<name>".` | 数组中存在空名迁移，或两个迁移同名。 | 为每个迁移取唯一且非空的名称。依据：`src/core/sqlo.ts:780`、`src/core/sqlo.ts:783`。 |
+| `Migration "<name>" changed after it was applied (checksum mismatch). Applied migrations must stay immutable.` | 已应用迁移的 `name`/`up`/`down` 文本被修改。 | 撤销修改，改为新增一个迁移。依据：`src/core/sqlo.ts:801`、`src/core/sqlo.ts:735`。 |
+| `Migration "<name>" failed (transaction rolled back).` / `… (rolled back to savepoint).` / `Migration "<name>" failed. DB has been rolled back.` | 迁移 SQL 或 `up()` 抛错。原始错误在 `cause` 中。 | 修正迁移；之前的迁移保持已应用。依据：`src/core/sqlo.ts:829`、`src/async/async.ts:782`。 |
+| `Migration "<name>" returned a Promise from an async up(). …` | 同步 `migrate()` 收到异步 `up()`。通过 `cause` 访问。 | 使用同步 `up()`，或 `AsyncSqlo.migrate()`。依据：`src/core/sqlo.ts:1042`。 |
 | `Cannot load .mjs migration synchronously: "<file>". …` / `Cannot load ESM migration "<file>" synchronously. …` | `loadMigrationsSync` 遇到 `.mjs`，或遇到 ESM / 含顶层 await 的 `.js`/`.cjs`。 | 使用 `loadMigrations()`。依据：`src/migration/migration.ts:148`、`src/migration/migration.ts:162`。 |
 | `Failed to parse table definition JSON "<path>": <reason>` / `Table definition JSON "<path>" must contain a single object, got <kind>.` / `Invalid table definition "<path>":` + 列表 | `loadTableDefSync` 解析或校验失败。 | 修正 JSON；校验错误会指出列或索引。依据：`src/schema/json.ts:43`、`src/schema/json.ts:47`、`src/schema/json.ts:54`。 |
 | `Table "<table>" does not exist.` | `reflectTableSchema()` 查询不存在的表。 | 检查名称，或先用 `db.tableExists()`。依据：`src/schema/reflect.ts:94`。 |
 | `Invalid SQL identifier: "<name>". …` / `Invalid identifier: "<name>". …` | `quoteIdent` / `sql.ident` 收到 `/^[A-Za-z_][A-Za-z0-9_$]*(\.[A-Za-z_][A-Za-z0-9_$]*)*$/` 之外的字符。 | 传普通标识符；值请改用绑定参数。依据：`src/query/sql.ts:33`、`src/query/sql.ts:146`。 |
 | `sql`...` must be used as a tagged template literal, not a function call.` | 以 `sql('…')` 形式调用 `sql`。 | 使用 `` sql`…` ``。依据：`src/query/sql.ts:96`。 |
 | `Invalid userId: "<id>". Must match /^[A-Za-z0-9][A-Za-z0-9._-]*$/ …` / `fileName() for "<id>" must be a plain file name, got "<name>".` / `fileName() maps both "<a>" and "<b>" to "<file>" — each tenant must have its own database file.` / `Invalid maxOpen: <n>. Expected a positive integer or Infinity.` | `MultiSqlo` 的输入校验。 | 修正租户 id、`fileName` 策略或 `maxOpen`。依据：`src/core/multi-sqlo.ts:106`、`src/core/multi-sqlo.ts:133`、`src/core/multi-sqlo.ts:139`、`src/core/multi-sqlo.ts:89`。 |
-| `AsyncSqlo worker exited unexpectedly (code <n>). Create a new AsyncSqlo instance.` / `AsyncSqlo worker has exited. Create a new AsyncSqlo instance to continue.` / `AsyncSqlo worker was terminated. Create a new AsyncSqlo instance.` | worker 线程退出或被终止。 | 新建 `AsyncSqlo`；之后每次调用都会拒绝。依据：`src/async/async.ts:317`、`src/async/async.ts:318`、`src/async/async.ts:916`。 |
+| `AsyncSqlo worker exited unexpectedly (code <n>). Create a new AsyncSqlo instance.` / `AsyncSqlo worker has exited. Create a new AsyncSqlo instance to continue.` / `AsyncSqlo worker was terminated. Create a new AsyncSqlo instance.` | worker 线程退出或被终止。 | 新建 `AsyncSqlo`；之后每次调用都会拒绝。依据：`src/async/async.ts:318`、`src/async/async.ts:319`、`src/async/async.ts:919`。 |
 | 警告 `SQLO_SCHEMA_WARNING`：`Column "<col>" has a non-standard type "<type>". …` | `define()` 接受了映射集合之外的类型。 | 若是有意为之：类型会原样输出；否则修正拼写。依据：`src/schema/validate.ts:99`、`src/core/sqlo.ts:711`。 |
 | 警告 `SQLO_FOREIGN_KEYS_DISABLED` | 在 `enableForeignKeyConstraints: false` 的连接上声明了 `references`。 | 打开外键约束，或接受动作不生效。依据：`src/core/sqlo.ts:718`。 |
 
+</details>
+
 ## 兼容性
+
+<details>
+<summary>平台与版本限制</summary>
 
 | 项目 | 取值 | 说明 |
 |---|---|---|
-| Node.js | `>= 22.5.0` | 即 `node:sqlite` 引入的版本；由 `package.json` 的 `engines` 声明。Node 将该模块标记为实验性；在仍需要开关的版本上以 `--experimental-sqlite` 运行。 |
+| Node.js | 22.x 从 22.18.0 起，或 24.4.0 及以上 | 依赖原生连接状态和整数、约束选项；不支持 Node 23 或 24.0–24.3。无需 SQLite 实验标志。 |
 | 测试矩阵 | Node 22 与 24 跑 Ubuntu；Node 24 跑 macOS 与 Windows | 完整套件跑在 Ubuntu 上。 |
 | 模块体系 | 仅 ESM | `"type": "module"`，单一入口。使用 `import { Sqlo } from '@chaeco/sqlo'`。 |
 | 运行时依赖 | 无 | 仅使用 `node:sqlite`、`node:worker_threads`、`node:async_hooks`、`node:fs`、`node:path`、`node:crypto`、`node:url`。 |
@@ -1486,18 +1899,30 @@ db.all('SELECT * FROM users WHERE email = ?', 'a@b.c');
 | `journalMode` 默认不应用 | 已知限制 | 日志模式持久化在数据库文件中；需要变更时必须显式传选项。 |
 | 列类型名原样输出 | 已知限制 | 非标准名称按类型亲和性处理，会触发 `SQLO_SCHEMA_WARNING`，在 TypeScript 中按 `string` 处理。 |
 
+</details>
+
 ## 文档
+
+<details>
+<summary>参考文档与可运行示例</summary>
 
 | 文件 | 内容 |
 |---|---|
 | [README.md](README.md) | 英文主文档：安装、快速开始、完整 API、行为、错误与兼容性。 |
 | [README.zh-CN.md](README.zh-CN.md) | 本文件，上述文档的简体中文版。 |
 | [CHANGELOG.md](CHANGELOG.md) | 版本记录，每个版本一条。 |
-| [AGENTS.md](AGENTS.md) | 面向 agent 与贡献者的指南：路径地图、构建与测试命令、约定、坑点与验证清单。 |
+| [AGENTS.md](AGENTS.md) | 贡献规则与提交前检查要求。 |
 | [llms.txt](llms.txt) | 给 LLM 上下文的紧凑机器可读包概览与 API 速查。 |
 | [llms-full.txt](llms-full.txt) | `llms.txt`、`AGENTS.md`、两份 README 与示例的单文件汇编，由 `npm run docs:llms` 生成。 |
 | [examples/basic/README.md](examples/basic/README.md) | 可运行的端到端示例：迁移、schema DSL、CRUD、联表、事务、`ATTACH`、`MultiSqlo`、备份。 |
 
+</details>
+
 ## 许可证
 
+<details>
+<summary>授权条款</summary>
+
 MIT，完整文本见 [LICENSE](./LICENSE)。
+
+</details>

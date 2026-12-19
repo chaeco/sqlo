@@ -17,7 +17,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        node: [22, 24] # 22 = 最低要求 (node:sqlite), 24 = 当前 LTS
+        node: [22, 24] # Latest patch in each supported major exercised here.
         exclude:
           # Keep the pricier runners to the current LTS only.
           - os: macos-latest
@@ -46,6 +46,9 @@ jobs:
       - name: Check README contract
         run: npm run docs:readme
 
+      - name: Check llms-full.txt is fresh
+        run: npm run docs:llms:check
+
       - name: Test
         run: npm test
 
@@ -53,10 +56,35 @@ jobs:
         if: matrix.os == 'ubuntu-latest' && matrix.node == 24
         run: npm run test:coverage
 
+  runtime-floor:
+    name: Runtime contract (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - { node: '22.18.0', args: '' }
+          - { node: '24.4.0', args: '' }
+          - { node: '22.5.0', args: '--experimental-sqlite' }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+      - if: matrix.node != '22.5.0'
+        run: node scripts/check-runtime.mjs
+      - if: matrix.node == '22.5.0'
+        run: node ${{ matrix.args }} scripts/check-runtime.mjs --expect-unsupported
+
   examples:
     name: Examples build & run
     runs-on: ubuntu-latest
-    needs: test
+    needs: [test, runtime-floor]
     steps:
       - name: Checkout
         uses: actions/checkout@v7

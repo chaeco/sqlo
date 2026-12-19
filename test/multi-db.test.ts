@@ -39,6 +39,24 @@ describe('attach / detach', () => {
     assert.equal(model.count(), 1);
   });
 
+  it('syncs and replaces indexes in the attached schema without touching main', () => {
+    db.attach(':memory:', 'aux');
+    const schema = {
+      name: 'aux.items',
+      columns: { id: { type: 'INTEGER' } },
+      indexes: [{ name: 'idx_items', columns: ['id'] }],
+    } as const;
+    db.define({ ...schema, name: 'items' }).sync();
+    db.define(schema).sync();
+    const diff = schemaDiff(schema, {
+      ...schema,
+      indexes: [{ ...schema.indexes[0], unique: true }],
+    });
+    db.exec(diff.statements.join('\n'));
+    assert.equal(db.get<{ unique: number }>('PRAGMA aux.index_list(items)')?.unique, 1);
+    assert.equal(db.get<{ unique: number }>('PRAGMA main.index_list(items)')?.unique, 0);
+  });
+
   it('supports CRUD, insertMany, and cross-database raw queries', () => {
     const auxPath = join(dir, 'audit.db');
     db.attach(auxPath, 'audit');
